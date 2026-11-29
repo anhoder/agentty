@@ -74,7 +74,12 @@ jobs:
             BUILD_REF: ${{ github.ref }}
             BUILD_TAG: ${{ github.ref_name }}
             BUILD_SHA: ${{ github.sha }}
+            HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         steps:
+            - uses: actions/checkout@v7.0.1
+              with:
+                  persist-credentials: false
+
             - uses: actions/download-artifact@v8
               with:
                   name: macos-universal
@@ -99,6 +104,10 @@ jobs:
                           gh release create nightly --target "$BUILD_SHA" --title Nightly \
                               --notes "$notes" --prerelease --latest=false
                       fi
+                      dmg=$(find dist -maxdepth 1 -name '*.dmg' -print -quit)
+                      if [[ -n "$dmg" ]]; then
+                          cp "$dmg" dist/kitty-nightly.dmg
+                      fi
                       gh release upload nightly dist/*.dmg --clobber
                       # Keep only the current DMG when the application version changes.
                       gh release view nightly --json assets --jq '.assets[].name' |
@@ -108,3 +117,38 @@ jobs:
                               fi
                           done
                   fi
+
+            - name: Update Homebrew tap
+              if: env.HOMEBREW_TAP_TOKEN != ''
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  tap_dir="$RUNNER_TEMP/homebrew-repo"
+                  git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/anhoder/homebrew-repo.git" "$tap_dir"
+                  if [[ "$BUILD_REF" == refs/tags/v* ]]; then
+                      dmg=$(find dist -maxdepth 1 -name '*.dmg' -print -quit)
+                      version=$(basename "$dmg" .dmg)
+                      version=${version#kitty-}
+                      sha=$(sha256sum "$dmg" | awk '{print $1}')
+                      python3 .github/workflows/update_homebrew_cask.py --mode stable \
+                          --cask "$tap_dir/Casks/agentty.rb" --version "$version" --tag "$BUILD_TAG" --sha256 "$sha"
+                  else
+                      dmg=dist/kitty-nightly.dmg
+                      sha=$(sha256sum "$dmg" | awk '{print $1}')
+                      python3 .github/workflows/update_homebrew_cask.py --mode nightly \
+                          --cask "$tap_dir/Casks/agentty-nightly.rb" --sha256 "$sha"
+                  fi
+                  cd "$tap_dir"
+                  git config user.name "github-actions[bot]"
+                  git config user.email "github-actions[bot]@users.noreply.github.com"
+                  if git diff --quiet; then
+                      echo 'Homebrew casks are already up to date'
+                      exit 0
+                  fi
+                  git add Casks/agentty.rb Casks/agentty-nightly.rb
+                  git commit -m "Update agentty casks for ${BUILD_TAG} (${BUILD_SHA:0:9})"
+                  git push origin HEAD:main
+
+            - name: Warn about missing Homebrew tap token
+              if: env.HOMEBREW_TAP_TOKEN == ''
+              run: echo "::warning::HOMEBREW_TAP_TOKEN is not set; the Homebrew tap was not updated"
