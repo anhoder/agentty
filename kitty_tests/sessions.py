@@ -393,7 +393,7 @@ class TestSessions(BaseTest):
         # Wrapped lines are re-wrapped to the width of the new screen
         wider = restore(data, cols=30)
         self.ae(text(wider)[-2:], ['red 0123456789abcdef', 'link'])
-        self.assertTrue(any(url.endswith('https://x.org') for url, hyperlink_id in wider.hyperlinks_as_set()))
+        self.assertTrue(any(key.partition(':')[2] == 'https://x.org' for key, hyperlink_id in wider.hyperlinks_as_set()))
 
         # The scrollback pager history is not saved, so at most scrollback + lines lines are restored
         src = self.create_screen(cols=10, lines=4, scrollback=5)

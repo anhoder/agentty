@@ -145,6 +145,12 @@ func ExtractAllFromTar(tr *tar.Reader, dest_path string, optss ...TarExtractOpti
 		if !filepath.IsAbs(dest) {
 			dest = filepath.Join(dest_path, dest)
 		}
+		// Validate the archive-supplied path before touching the file system.
+		// The symlink resolution below stats and reads links along the path,
+		// so an entry outside dest_path must be rejected first.
+		if !strings.HasPrefix(dest, needed_prefix) {
+			continue
+		}
 		if hdr.Typeflag == tar.TypeDir {
 			dest, err = EvalSymlinksThatExist(dest)
 		} else {

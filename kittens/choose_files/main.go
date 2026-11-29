@@ -325,22 +325,19 @@ func load_config(opts *Options) (ans *Config, err error) {
 		if !found {
 			return nil, fmt.Errorf("invalid value %s in video_preview", x)
 		}
-		var i uint64
 		switch k {
 		case "duration":
 			if video_duration, err = strconv.ParseFloat(v, 64); err != nil {
 				return nil, fmt.Errorf("invalid %s in video_preview: %s", k, v)
 			}
 		case "fps":
-			if i, err = strconv.ParseUint(v, 10, 0); err != nil {
+			if video_fps, err = strconv.Atoi(v); err != nil || video_fps < 0 {
 				return nil, fmt.Errorf("invalid %s in video_preview: %s", k, v)
 			}
-			video_fps = int(i)
 		case "width":
-			if i, err = strconv.ParseUint(v, 10, 0); err != nil {
+			if video_width, err = strconv.Atoi(v); err != nil || video_width < 0 {
 				return nil, fmt.Errorf("invalid %s in video_preview: %s", k, v)
 			}
-			video_width = int(i)
 		default:
 			return nil, fmt.Errorf("unrecognized key in video_preview: %s", k)
 		}

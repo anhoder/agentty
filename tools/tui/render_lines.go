@@ -25,7 +25,7 @@ type RenderLines struct {
 }
 
 var hyperlink_pat = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile("\x1b]8;([^;]*);(.*?)(?:\x1b\\\\|\a)")
+	return regexp.MustCompile("\x1b]8;([^;]*);(.*?)(?:\x1b\\\\|\x07)")
 })
 
 // Render lines in the specified rectangle. If width > 0 then lines are wrapped

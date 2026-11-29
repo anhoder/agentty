@@ -50,6 +50,10 @@ def as_unicode(x: str | bytes) -> str:
 
 
 def encode_bypass(request_id: str, bypass: str) -> str:
+    # Legacy "sha256" bypass protocol. The digest format is part of the wire
+    # protocol, so it cannot be replaced with a password KDF without breaking
+    # clients that still use this protocol. New clients use the timestamped,
+    # encrypted kitty-1 payload handled in check_bypass().
     import hashlib
 
     q = request_id + ';' + bypass
