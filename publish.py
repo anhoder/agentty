@@ -32,7 +32,7 @@ release_branch = 'master'
 VERSION_BRANCH_PAT = re.compile(r'^version-(\d+)\.(\d+)$')
 with open('kitty/constants.py') as f:
     raw = f.read()
-nv = re.search(r'^version: Version\s+=\s+Version\((\d+), (\d+), (\d+)\)', raw, flags=re.MULTILINE)
+nv = re.search(r'^version: Version\s+=\s+Version\((\d+), (\d+), (\d+)(?:, (\d+))?\)', raw, flags=re.MULTILINE)
 if nv is not None:
     version = f'{nv.group(1)}.{nv.group(2)}.{nv.group(3)}'
 ap = re.search(r"^appname: str\s+=\s+'([^']+)'", raw, flags=re.MULTILINE)

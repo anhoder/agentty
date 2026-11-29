@@ -37,23 +37,34 @@ def version_notification_log() -> str:
     return os.path.join(cache_dir(), 'new-version-notifications-1.txt')
 
 
+def format_version(v: Version) -> str:
+    parts = [v.major, v.minor, v.patch]
+    if v.fork:
+        parts.append(v.fork)
+    return '.'.join(map(str, parts))
+
+
 def notify_new_version(release_version: Version) -> None:
-    get_boss().notification_manager.send_new_version_notification('.'.join(map(str, release_version)))
+    get_boss().notification_manager.send_new_version_notification(format_version(release_version))
 
 
 def release_version_from_tag(tag: str) -> str:
-    """Return the upstream base version from a fork release tag.
+    """Return the version encoded in a fork release tag.
 
-    Fork tags look like v0.51.0-agentty.1, the 'v' and the fork suffix are
-    ignored so the result can be compared with the running kitty version.
+    Fork tags look like v0.51.0-agentty.1; the fork counter becomes the fourth
+    version component so that every fork release can trigger an update.
     """
     if tag.startswith('v'):
         tag = tag[1:]
-    base = tag.partition('-')[0]
+    base, sep, suffix = tag.partition('-')
     parts = base.split('.')
-    if len(parts) == 3 and all(p.isdigit() for p in parts):
-        return base
-    return '0.0.0'
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return '0.0.0'
+    if sep:
+        fork = suffix.rpartition('.')[2]
+        if fork.isdigit():
+            return f'{base}.{fork}'
+    return base
 
 
 def get_released_version() -> str:
@@ -70,7 +81,7 @@ def parse_line(line: str) -> Notification:
     parts = line.split(',')
     version, timestamp, count = parts
     parts = version.split('.')
-    v = Version(int(parts[0]), int(parts[1]), int(parts[2]))
+    v = Version(*map(int, parts))
     return Notification(v, float(timestamp), int(count))
 
 
@@ -87,7 +98,7 @@ def read_cache() -> dict[Version, Notification]:
     return notified_versions
 
 
-def already_notified(version: tuple[int, int, int]) -> bool:
+def already_notified(version: Version) -> bool:
     notified_versions = read_cache()
     return version in notified_versions
 
@@ -102,7 +113,7 @@ def save_notification(version: Version) -> None:
     lines = []
     for version in sorted(notified_versions):
         n = notified_versions[version]
-        lines.append('{},{},{}'.format('.'.join(map(str, n.version)), n.time_of_last_notification, n.notification_count))
+        lines.append('{},{},{}'.format(format_version(n.version), n.time_of_last_notification, n.notification_count))
     atomic_save('\n'.join(lines).encode('utf-8'), version_notification_log())
 
 
