@@ -4,10 +4,6 @@ image:./docs/_static/agentty.jpg["preview", link="https://github.com/anhoder/age
 
 ---
 
-If you live in the terminal, *kitty* is made for **you**!
-
-See https://sw.kovidgoyal.net/kitty/[the kitty website].
-
 image:https://github.com/anhoder/agentty/actions/workflows/ci.yml/badge.svg["Unit tests", link="https://github.com/anhoder/agentty/actions/workflows/ci.yml"]
 
 == Installation
