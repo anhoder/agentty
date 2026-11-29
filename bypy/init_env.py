@@ -24,8 +24,10 @@ def read_src_file(name):
 def initialize_constants():
     kitty_constants = {}
     src = read_src_file('constants.py')
-    nv = re.search(r'Version\((\d+), (\d+), (\d+)\)', src)
-    kitty_constants['version'] = f'{nv.group(1)}.{nv.group(2)}.{nv.group(3)}'
+    nv = re.search(r'Version\((\d+), (\d+), (\d+)(?:, (\d+))?\)', src)
+    if nv is None:
+        raise SystemExit('Could not parse the version from kitty/constants.py')
+    kitty_constants['version'] = '.'.join(p for p in nv.groups() if p is not None)
     kitty_constants['appname'] = re.search(r'appname: str\s+=\s+(u{0,1})[\'"]([^\'"]+)[\'"]', src).group(2)
     kitty_constants['cacerts_url'] = 'https://curl.haxx.se/ca/cacert.pem'
     return kitty_constants
