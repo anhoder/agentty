@@ -93,6 +93,16 @@ func link_or_copy(src, dest string) (is_symlink bool, err error) {
 	return false, nil
 }
 
+// chmod_inside changes permissions only if path is still inside prefix. This
+// guards the deferred directory chmods against a destination tree swapped
+// while extraction is running.
+func chmod_inside(path, prefix string, mode fs.FileMode) error {
+	if !strings.HasPrefix(path, prefix) {
+		return nil
+	}
+	return os.Chmod(path, mode)
+}
+
 func ExtractAllFromTar(tr *tar.Reader, dest_path string, optss ...TarExtractOptions) (count int, err error) {
 	opts := TarExtractOptions{}
 	if len(optss) > 0 {
@@ -172,7 +182,7 @@ func ExtractAllFromTar(tr *tar.Reader, dest_path string, optss ...TarExtractOpti
 				return
 			}
 			if err = set_metadata(func(m fs.FileMode) error {
-				dir_chmods = append(dir_chmods, func() error { return os.Chmod(dest, m) })
+				dir_chmods = append(dir_chmods, func() error { return chmod_inside(dest, needed_prefix, m) })
 				return nil
 			}, hdr.Mode); err != nil {
 				return
@@ -228,7 +238,7 @@ func ExtractAllFromTar(tr *tar.Reader, dest_path string, optss ...TarExtractOpti
 			} else if is_symlink, err = is_symlink_path(dest); err != nil {
 				return
 			}
-			chmod := func(m fs.FileMode) error { return os.Chmod(dest, m) }
+			chmod := func(m fs.FileMode) error { return chmod_inside(dest, needed_prefix, m) }
 			if is_symlink {
 				// os.Chmod() follows symlinks
 				chmod = nil
