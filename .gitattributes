@@ -23,7 +23,7 @@ glfw/*.c linguist-vendored=true
 glfw/*.h linguist-vendored=true
 3rdparty/** linguist-vendored=true
 # Homebrew DSL, not Ruby source; keep it out of language stats and CodeQL detection
-Brewfile linguist-detectable=false
+Brewfile -linguist-detectable
 kittens/unicode_input/names.h linguist-generated=true
 tools/wcswidth/char-props-data.go linguist-generated=true
 tools/unicode_names/names.txt linguist-generated=true
