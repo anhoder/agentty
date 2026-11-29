@@ -1,20 +1,22 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2019, Kovid Goyal <kovid at kovidgoyal.net>
 
+import json
 import os
 import subprocess
 import time
 from contextlib import suppress
 from typing import NamedTuple
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .config import atomic_save
-from .constants import Version, cache_dir, clear_handled_signals, kitty_exe, version, website_url
+from .constants import Version, cache_dir, clear_handled_signals, kitty_exe, version
 from .fast_data_types import add_timer, get_boss, monitor_pid
 from .utils import log_error, open_url
 
-CHANGELOG_URL = website_url('changelog')
-RELEASED_VERSION_URL = website_url() + 'current-version.txt'
+FORK_RELEASES_URL = 'https://github.com/anhoder/agentty/releases'
+CHANGELOG_URL = FORK_RELEASES_URL
+RELEASED_VERSION_URL = 'https://api.github.com/repos/anhoder/agentty/releases/latest'
 CHECK_INTERVAL = 24 * 60 * 60.0
 
 
@@ -39,12 +41,29 @@ def notify_new_version(release_version: Version) -> None:
     get_boss().notification_manager.send_new_version_notification('.'.join(map(str, release_version)))
 
 
+def release_version_from_tag(tag: str) -> str:
+    """Return the upstream base version from a fork release tag.
+
+    Fork tags look like v0.51.0-agentty.1, the 'v' and the fork suffix are
+    ignored so the result can be compared with the running kitty version.
+    """
+    if tag.startswith('v'):
+        tag = tag[1:]
+    base = tag.partition('-')[0]
+    parts = base.split('.')
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return base
+    return '0.0.0'
+
+
 def get_released_version() -> str:
     try:
-        raw = urlopen(RELEASED_VERSION_URL).read().decode('utf-8').strip()
+        req = Request(RELEASED_VERSION_URL, headers={'User-Agent': 'agentty-update-check', 'Accept': 'application/vnd.github+json'})
+        with urlopen(req, timeout=10) as f:
+            release = json.load(f)
+        return release_version_from_tag(str(release.get('tag_name') or ''))
     except Exception:
-        raw = '0.0.0'
-    return str(raw)
+        return '0.0.0'
 
 
 def parse_line(line: str) -> Notification:
