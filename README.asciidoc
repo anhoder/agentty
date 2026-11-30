@@ -31,15 +31,16 @@ brew install --cask anhoder/repo/agentty-nightly
 brew update && brew upgrade --cask agentty-nightly
 ----
 
-The stable cask follows GitHub releases; the nightly cask always fetches the current nightly build. Both install `kitty.app` and conflict with the official kitty cask. The builds are unsigned and not notarized; the casks remove the quarantine attribute on install.
+The stable cask follows GitHub releases; the nightly cask always fetches the current nightly build. Both install `kitty.app` and conflict with the official kitty cask. Nightly builds use a fixed self-signed certificate; neither channel is notarized by Apple. The casks remove the quarantine attribute on install.
 
 == GitHub Actions
 
 * `CI`: Python and Go unit tests on macOS for pushes to `master` and pull requests targeting it. Older runs are cancelled when new commits arrive.
-* `Build`: unsigned universal macOS DMGs for `v*` tags and daily nightly builds at 18:00 UTC (02:00 China Standard Time). Both workflows can also be started manually; manual builds must select `master` or a `v*` tag.
+* `Build`: universal macOS DMGs for `v*` tags and daily nightly builds at 18:00 UTC (02:00 China Standard Time). Nightly builds use a fixed self-signed certificate; tag builds retain ad-hoc signing. Both workflows can also be started manually; manual builds must select `master` or a `v*` tag.
 * Tag builds upload their DMG to the matching GitHub Release. Scheduled and manual branch builds update the `nightly` prerelease and its tag to the built commit. Download them from https://github.com/anhoder/agentty/releases[Releases].
 * Tag releases and nightly builds update the casks in https://github.com/anhoder/homebrew-repo[anhoder/homebrew-repo] when the optional `HOMEBREW_TAP_TOKEN` secret is configured; the token needs Contents: write access to that repository. Sync a local clone of the tap with `git pull`.
-* DMG builds use `make macos-app-deps` and `make macos-app`, including the packaged application's tests. Signing and notarization are disabled; no personal certificate is required beyond the workflow's `GITHUB_TOKEN` and the optional `HOMEBREW_TAP_TOKEN` used for tap updates.
+* DMG builds use `make macos-app-deps` and `make macos-app`, including the packaged application's tests. Apple Developer ID signing and notarization are disabled. Nightly builds require `NIGHTLY_SIGNING_P12_BASE64` (the base64-encoded PKCS#12 certificate and private key) and `NIGHTLY_SIGNING_P12_PASSWORD` in repository Actions secrets; missing secrets fail the build rather than reverting to ad-hoc signing. The runner imports the identity into a temporary keychain, passes its fingerprint through `KITTY_CODESIGN_IDENTITY`, and removes the keychain afterwards.
+* Reuse and securely back up the same certificate and private key for every nightly. Rotating them changes the application's identity and requires fresh macOS privacy grants. Switching from an older ad-hoc build also requires re-approval. The main app and Quick Access have separate bundle identifiers and permissions. Self-signing is not Apple trust or notarization; permission retention must be verified across real upgrades on the target Mac.
 
 == Upstream resources
 

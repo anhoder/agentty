@@ -32,6 +32,40 @@ jobs:
                   fetch-depth: 0 # Required by the documentation's commit links
                   persist-credentials: false
 
+            - name: Import fixed nightly signing identity
+              if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+              env:
+                  SIGNING_P12_BASE64: ${{ secrets.NIGHTLY_SIGNING_P12_BASE64 }}
+                  SIGNING_P12_PASSWORD: ${{ secrets.NIGHTLY_SIGNING_P12_PASSWORD }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  : "${SIGNING_P12_BASE64:?Missing NIGHTLY_SIGNING_P12_BASE64}"
+                  : "${SIGNING_P12_PASSWORD:?Missing NIGHTLY_SIGNING_P12_PASSWORD}"
+                  umask 077
+                  keychain="$RUNNER_TEMP/agentty-nightly.keychain-db"
+                  p12="$RUNNER_TEMP/agentty-nightly.p12"
+                  keychain_password=$(openssl rand -base64 32)
+                  printf '%s' "$SIGNING_P12_BASE64" | base64 --decode > "$p12"
+                  security create-keychain -p "$keychain_password" "$keychain"
+                  security set-keychain-settings -lut 21600 "$keychain"
+                  security unlock-keychain -p "$keychain_password" "$keychain"
+                  security import "$p12" -k "$keychain" -P "$SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+                  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+                  security list-keychains -d user > "$RUNNER_TEMP/agentty-original-keychains"
+                  python3 - "$keychain" <<'PY'
+                  import shlex
+                  import subprocess
+                  import sys
+                  current = shlex.split(subprocess.check_output(['security', 'list-keychains', '-d', 'user'], text=True))
+                  subprocess.check_call(['security', 'list-keychains', '-d', 'user', '-s', sys.argv[1], *current])
+                  PY
+                  # Select by fingerprint, not a potentially ambiguous certificate name.
+                  identity=$(security find-certificate -a -Z "$keychain" | awk '/SHA-1 hash:/ {print $3}')
+                  [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]
+                  echo "KITTY_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+                  rm "$p12"
+
             - uses: actions/setup-python@v7.1.0
               with:
                   python-version: '3.14'
@@ -52,8 +86,28 @@ jobs:
             - name: Prepare bypy dependencies
               run: make macos-app-deps BYPY_PYTHON="$(command -v python3)"
 
-            - name: Build and test unsigned DMG
+            - name: Build and test DMG (fixed certificate for nightly)
               run: make macos-app BYPY_PYTHON="$(command -v python3)" MACOS_SIGN=0 MACOS_NOTARIZE=0
+
+            - name: Remove nightly signing material
+              if: ${{ always() && !startsWith(github.ref, 'refs/tags/v') }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  if [[ -f "$RUNNER_TEMP/agentty-original-keychains" ]]; then
+                      python3 - <<'PY'
+                  import os
+                  import pathlib
+                  import shlex
+                  import subprocess
+                  original = pathlib.Path(os.environ['RUNNER_TEMP'], 'agentty-original-keychains').read_text()
+                  subprocess.check_call(['security', 'list-keychains', '-d', 'user', '-s', *shlex.split(original)])
+                  PY
+                  fi
+                  if [[ -f "$RUNNER_TEMP/agentty-nightly.keychain-db" ]]; then
+                      security delete-keychain "$RUNNER_TEMP/agentty-nightly.keychain-db"
+                  fi
+                  rm -f "$RUNNER_TEMP/agentty-nightly.p12" "$RUNNER_TEMP/agentty-original-keychains"
 
             - uses: actions/upload-artifact@v7
               with:
@@ -95,7 +149,7 @@ jobs:
                       fi
                       gh release upload "$BUILD_TAG" dist/*.dmg --clobber
                   else
-                      notes="Unsigned macOS universal build from commit $BUILD_SHA."
+                      notes="Self-signed macOS universal build from commit $BUILD_SHA; not notarized by Apple."
                       if gh release view nightly >/dev/null 2>&1; then
                           gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
                               -f sha="$BUILD_SHA" -F force=true
