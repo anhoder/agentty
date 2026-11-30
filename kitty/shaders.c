@@ -3220,10 +3220,32 @@ blank_os_window(OSWindow *osw) {
 
 #ifdef __APPLE__
 static void
+capture_pane_animation_previous(OSWindow *w) {
+    PaneAnimation *a = &w->pane_animation;
+    if (!a->capture_previous) return;
+    a->capture_previous = false;
+    glActiveTexture(GL_TEXTURE0 + GRAPHICS_UNIT);
+    if (!a->previous_texture_id) {
+        glGenTextures(1, &a->previous_texture_id);
+        glBindTexture(GL_TEXTURE_2D, a->previous_texture_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w->viewport_width, w->viewport_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    } else glBindTexture(GL_TEXTURE_2D, a->previous_texture_id);
+    // Capture the last displayed presentation once on the GPU, including
+    // interrupted motion, before the final-layout content pass overwrites it.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_FRONT);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w->viewport_width, w->viewport_height);
+    glReadBuffer(GL_BACK);
+}
+
+static void
 prepare_pane_animation_target(OSWindow *w) {
     PaneAnimation *a = &w->pane_animation;
     const int width = w->viewport_width, height = w->viewport_height;
     if (a->texture_id && (a->texture_width != width || a->texture_height != height)) {
+        if (a->previous_texture_id) free_texture(&a->previous_texture_id);
         free_texture(&a->texture_id);
         if (a->framebuffer_id) free_framebuffer(&a->framebuffer_id);
         a->content_valid = false;
@@ -3257,6 +3279,7 @@ static void
 start_os_window_rendering(OSWindow *os_window, Tab *tab) {
 #ifdef __APPLE__
     if (os_window->pane_animation.active) prepare_pane_animation_target(os_window);
+    capture_pane_animation_previous(os_window);
 #endif
     set_framebuffer_to_use_for_output(final_content_framebuffer(os_window));
     bind_framebuffer_for_output(0);
@@ -3850,6 +3873,7 @@ draw_pane_animation(OSWindow *w, Tab *tab, monotonic_t now) {
     PaneAnimation *a = &w->pane_animation;
     if (!a->active) {
         a->content_valid = false;
+        if (a->previous_texture_id) free_texture(&a->previous_texture_id);
         if (a->texture_id && (uint64_t)a->texture_width * (uint64_t)a->texture_height * 4 > PANE_ANIMATION_TEXTURE_CACHE_BYTES) {
             free_texture(&a->texture_id);
             if (a->framebuffer_id) free_framebuffer(&a->framebuffer_id);
@@ -3899,6 +3923,27 @@ draw_pane_animation(OSWindow *w, Tab *tab, monotonic_t now) {
     glClearColor(((bg >> 16) & 255) / 255.f * alpha, ((bg >> 8) & 255) / 255.f * alpha, (bg & 255) / 255.f * alpha, alpha);
     glClear(GL_COLOR_BUFFER_BIT);
     double elapsed = monotonic_t_to_s_double(now) - a->started_at;
+    bool focus = a->style == PANE_ANIMATION_FOCUS && a->previous_texture_id;
+    float focus_progress = focus ? (float)pane_animation_ease(elapsed, a->duration) : 1.f;
+    if (focus) {
+        glBindTexture(GL_TEXTURE_2D, a->previous_texture_id);
+        // Snapshot values are already output-encoded, unlike the live sRGB
+        // attachment. Use the non-converting variant for this one draw.
+        bind_program(GRAPHICS_PREMULT_PROGRAM);
+        glUniform1i(program_uniform_location(GRAPHICS_PREMULT_PROGRAM, "image"), GRAPHICS_UNIT);
+        glUniform1f(program_uniform_location(GRAPHICS_PREMULT_PROGRAM, "extra_alpha"), 1.f);
+        glUniform4f(program_uniform_location(GRAPHICS_PREMULT_PROGRAM, "src_rect"), 0, 1, 1, 0);
+        glUniform4f(program_uniform_location(GRAPHICS_PREMULT_PROGRAM, "dest_rect"), -1, 1, 1, -1);
+        // Fade the old layout into the canvas, not into an already-expanded
+        // foreground pane. Newly visible siblings are added below it next.
+        glEnable(GL_BLEND);
+        glBlendColor(0, 0, 0, 1.f - focus_progress);
+        glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        glDisable(GL_BLEND);
+        bind_program(program);
+        glBindTexture(GL_TEXTURE_2D, a->texture_id);
+    }
     size_t foreground = a->count;
     for (size_t i = 0; i < a->count; i++) {
         if (a->frames[i].id == a->foreground_id) { foreground = i; break; }
@@ -3908,9 +3953,10 @@ draw_pane_animation(OSWindow *w, Tab *tab, monotonic_t now) {
         size_t index = foreground == a->count ? i :
             (i == a->count - 1 ? foreground : i >= foreground ? i + 1 : i);
         const PaneAnimationFrame *frame = a->frames + index;
+        bool fading = focus && frame->id != a->foreground_id;
         PaneAnimationRect rect = frame->target;
         if (!(rect.width > 0 && rect.height > 0)) continue;
-        PaneAnimationRect presentation = pane_animation_sample(frame, elapsed, a->duration);
+        PaneAnimationRect presentation = fading ? rect : pane_animation_sample(frame, elapsed, a->duration);
         // Move on the pixel grid. Resize the clipping region, never the glyphs
         // or images in the freshly rendered final-layout texture.
         double x = round(presentation.x), y = round(presentation.y);
@@ -3931,21 +3977,32 @@ draw_pane_animation(OSWindow *w, Tab *tab, monotonic_t now) {
             }
             break;
         }
-        glClearColor(((pane_bg >> 16) & 255) / 255.f * alpha, ((pane_bg >> 8) & 255) / 255.f * alpha,
-                     (pane_bg & 255) / 255.f * alpha, alpha);
-        glClear(GL_COLOR_BUFFER_BIT);
-        double left = MAX(0., rect.x), top = MAX(0., rect.y);
-        double right = MIN((double)width, rect.x + MIN(rect.width, pane_width));
-        double bottom = MIN((double)height, rect.y + MIN(rect.height, pane_height));
+        if (!fading) {
+            glClearColor(((pane_bg >> 16) & 255) / 255.f * alpha, ((pane_bg >> 8) & 255) / 255.f * alpha,
+                         (pane_bg & 255) / 255.f * alpha, alpha);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        PaneAnimationRect content = pane_animation_content_rect(frame, presentation);
+        double content_x = round(content.x), content_y = round(content.y);
+        double left = MAX(0., MAX(rect.x, rect.x + x - content_x));
+        double top = MAX(0., MAX(rect.y, rect.y + y - content_y));
+        double right = MIN((double)width, rect.x + MIN(rect.width, x + pane_width - content_x));
+        double bottom = MIN((double)height, rect.y + MIN(rect.height, y + pane_height - content_y));
         if (right <= left || bottom <= top) continue;
-        x += left - rect.x;
-        y += top - rect.y;
+        x = content_x + left - rect.x;
+        y = content_y + top - rect.y;
         double r = x + right - left, b = y + bottom - top;
         glUniform4f(source, left / width, 1. - top / height, right / width, 1. - bottom / height);
         glUniform4f(destination, 2. * x / width - 1., 1. - 2. * y / height, 2. * r / width - 1., 1. - 2. * b / height);
         // Replace pixels, including their alpha, rather than darkening a
         // translucent pane by blending it over a second background layer.
-        draw_quad(false, 0);
+        if (fading) {
+            glEnable(GL_BLEND);
+            glBlendColor(0, 0, 0, focus_progress);
+            glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+            glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            glDisable(GL_BLEND);
+        } else draw_quad(false, 0);
     }
     unbind_program();
     unbind_vertex_array();

@@ -15,6 +15,107 @@ from .base import BaseTest
 
 
 class TestPaneAnimationCadence(BaseTest):
+    def test_zoom_style_configuration(self):
+        from kitty.config import load_config
+        from kitty.fast_data_types import set_options
+        from kitty.options.types import defaults
+
+        try:
+            for style in ('spring', 'smooth', 'reveal', 'focus'):
+                with self.subTest(style=style):
+                    errors = []
+                    opts = load_config(overrides=(f'window_zoom_animation {style}',), accumulate_bad_lines=errors)
+                    self.ae(errors, [])
+                    self.ae(opts.window_zoom_animation, style)
+                    set_options(opts)
+            errors = []
+            load_config(overrides=('window_zoom_animation invalid',), accumulate_bad_lines=errors)
+            self.ae(len(errors), 1)
+        finally:
+            set_options(defaults)
+
+    def test_zoom_transitions_and_interruption(self):
+        if not shutil.which('clang'):
+            self.skipTest('Native transition probe requires clang')
+        root = Path(os.getcwd() if getattr(sys, 'frozen', False) else kitty_base_dir)
+        source = (root / 'kitty/cocoa_window.m').read_text()
+        start = source.index('bool\ncocoa_prepare_pane_animation(')
+        end = source.index('\nvoid\ncocoa_update_search_overlay(', start)
+        # Substitute only AppKit queries. The real transition state machine and
+        # motion sampling run without an application, preferences or windows.
+        implementation = source[start:end].replace(
+            'NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion', 'reduce_motion'
+        ).replace('[(NSWindow *)glfwGetCocoaWindow(osw->handle) backingScaleFactor]', '1.')
+        prelude = r'''
+#include "kitty/pane-animation.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define OPT(x) options.x
+typedef double monotonic_t;
+typedef struct {uint64_t id; bool visible; struct {void *screen;} render_data; PaneAnimationRect rect;} Window;
+typedef struct {uint64_t id; unsigned active_window, num_windows; Window *windows; char layout_name[16];} Tab;
+typedef struct {
+    PaneAnimation pane_animation; Tab *tabs; unsigned active_tab;
+    int viewport_width, viewport_height; bool suppress_pane_animation;
+    struct {bool in_progress;} live_resize;
+} OSWindow;
+static struct {uint64_t active_drag_resize;} global_state;
+static struct {bool window_jelly_enabled; double window_jelly_duration, window_jelly_bounce, window_jelly_bounce_max;
+    PaneAnimationStyle window_zoom_animation;} options = {true, .35, 6.8, 0};
+static bool reduce_motion;
+static OSWindow *os_window_for_kitty_window(uint64_t id) {(void)id; return NULL;}
+static double monotonic_t_to_s_double(double t) {return t;}
+static PaneAnimationRect pane_animation_rect(const Window *w) {return w->rect;}
+static void fatal(const char *message) {fprintf(stderr, "%s\n", message); exit(1);}
+static void require(bool ok, const char *message) {if (!ok) fatal(message);}
+'''
+        scenario = r'''
+int main(void) {
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_FOCUS; style++) {
+        Window windows[] = {{1, true, {(void *)1}, {0,0,80,100}}, {2, true, {(void *)1}, {80,0,80,100}}};
+        Tab tab = {.id=1, .num_windows=2, .windows=windows, .layout_name="splits"};
+        OSWindow w = {.tabs=&tab, .viewport_width=160, .viewport_height=100};
+        options.window_zoom_animation = style;
+        cocoa_prepare_pane_animation(&w, 1);
+        require(!w.pane_animation.active, "first layout animated");
+        strcpy(tab.layout_name, "stack"); windows[1].visible = false; windows[0].rect.width = 160;
+        cocoa_prepare_pane_animation(&w, 2);
+        require(w.pane_animation.active && w.pane_animation.style == style, "Zoom ignored configured style");
+        require(w.pane_animation.capture_previous == (style == PANE_ANIMATION_FOCUS), "incorrect snapshot request");
+        PaneAnimationRect mid = pane_animation_sample(w.pane_animation.frames, .04, .35);
+        strcpy(tab.layout_name, "splits"); windows[1].visible = true; windows[0].rect.width = 80;
+        cocoa_prepare_pane_animation(&w, 2.04);
+        require(w.pane_animation.active && w.pane_animation.style == style, "leaving Zoom lost configured style");
+        PaneAnimationRect resumed = pane_animation_sample(w.pane_animation.frames, 0, .35);
+        require(fabs(mid.x - resumed.x) < 1e-9 && fabs(mid.width - resumed.width) < 1e-9, "interrupted motion jumped");
+        cocoa_prepare_pane_animation(&w, 3);
+        windows[0].rect.width = 70;
+        cocoa_prepare_pane_animation(&w, 4);
+        require(w.pane_animation.style == PANE_ANIMATION_SPRING, "Zoom style affected ordinary layout changes");
+        for (unsigned disabled = 0; disabled < 3; disabled++) {
+            reduce_motion = disabled == 0;
+            options.window_jelly_enabled = disabled != 1;
+            options.window_jelly_duration = disabled == 2 ? 0 : .35;
+            strcpy(tab.layout_name, disabled == 1 ? "splits" : "stack");
+            cocoa_prepare_pane_animation(&w, 5 + disabled);
+            require(!w.pane_animation.active, "disabled motion still animated");
+        }
+        reduce_motion = false; options.window_jelly_enabled = true; options.window_jelly_duration = .35;
+        free(w.pane_animation.frames); free(w.pane_animation.next_frames);
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='zoom-state-') as directory:
+            probe, executable = Path(directory) / 'probe.c', Path(directory) / 'probe'
+            probe.write_text(prelude + implementation + scenario)
+            result = subprocess.run(['clang', '-O2', '-I', str(root), str(probe), '-o', str(executable)], capture_output=True, text=True)
+            self.ae(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=5)
+            self.ae(result.returncode, 0, result.stdout + result.stderr)
+
     def test_display_frames_are_not_throttled_by_output_batching(self):
         if not shutil.which('clang'):
             self.skipTest('Native render scheduler probe requires clang')
@@ -127,7 +228,7 @@ class TestPaneAnimationPixels(BaseTest):
 
         root = Path(os.getcwd() if getattr(sys, 'frozen', False) else kitty_base_dir)
         source = (root / 'kitty/shaders.c').read_text()
-        helper_start = source.index('static void\nprepare_pane_animation_target(')
+        helper_start = source.index('static void\ncapture_pane_animation_previous(')
         helper_end = source.index('\n#endif', helper_start)
         start = source.index('static void\ndraw_pane_animation(')
         end = source.index('\n#endif', start)
@@ -203,6 +304,16 @@ static void draw_rounded_borders(BorderRects *, color_type, unsigned, bool, OSWi
 static void draw_cells(WindowRenderData *, OSWindow *, bool, bool, bool, Window *, Window *, monotonic_t);
 static struct {bool supports_framebuffer_srgb;} global_state;
 static GLuint programs[2], framebuffer, output_framebuffer;
+// Redirect only the probe's default framebuffer reads to an offscreen FBO.
+// The production capture path runs unchanged; no window or GUI is created.
+static void probe_bind_framebuffer(GLenum target, GLuint f) {
+    glBindFramebuffer(target, f ? f : framebuffer);
+}
+static void probe_read_buffer(GLenum buffer) {
+    glReadBuffer(buffer == GL_FRONT || buffer == GL_BACK ? GL_COLOR_ATTACHMENT0 : buffer);
+}
+#define glBindFramebuffer probe_bind_framebuffer
+#define glReadBuffer probe_read_buffer
 static const int width = 160, height = 120;
 static Region central;
 static float opacity = 1;
@@ -258,6 +369,7 @@ static GLuint shader(GLenum type, const char *text) {
     return s;
 }
 static unsigned char source_pixels[160 * 120 * 4];
+static unsigned char previous_pixels[160 * 120 * 4];
 static void rgba(color_type rgb, float alpha, unsigned char *pixel) {
     pixel[0] = (unsigned char)round(((rgb >> 16) & 255) * alpha);
     pixel[1] = (unsigned char)round(((rgb >> 8) & 255) * alpha);
@@ -279,6 +391,21 @@ static void expect_rect(int x, int y, int w, int h, color_type rgb, float alpha)
 static void paint_rect(int x, int y, int w, int h, color_type rgb, float alpha) {
     draw_rect(x, y, w, h, rgb, alpha);
     expect_rect(x, y, w, h, rgb, alpha);
+}
+static void capture_previous(OSWindow *w) {
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    draw_rect(0, 0, width, height, 0x284c70, opacity);
+    draw_rect(10, 10, 55, 65, 0x746348, opacity);
+    draw_rect(20, 20, 6, 10, 0xffffff, 1);
+    unsigned char pixels[160 * 120 * 4];
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    for (int y = 0; y < height; y++)
+        memcpy(previous_pixels + 4 * (y * width), pixels + 4 * ((height - 1 - y) * width), 4 * width);
+    w->pane_animation.capture_previous = true;
+    capture_pane_animation_previous(w);
+    require(!w->pane_animation.capture_previous, "snapshot capture was not consumed");
+    require(w->pane_animation.previous_texture_id != 0, "focus snapshot was not captured");
 }
 static void paint_source(OSWindow *w, const color_type *backgrounds, int marker_offset) {
     bind_framebuffer_for_output(w->pane_animation.framebuffer_id);
@@ -314,7 +441,8 @@ static void check_pixels(OSWindow *w, const color_type *backgrounds, double t) {
     Viewport presentations[2];
     require(a->count <= arraysz(presentations), "too many test panes");
     for (size_t i = 0; i < a->count; i++) {
-        PaneAnimationRect p = pane_animation_sample(a->frames + i, t, a->duration);
+        PaneAnimationRect p = a->style == PANE_ANIMATION_FOCUS && a->frames[i].id != a->foreground_id ?
+            a->frames[i].target : pane_animation_sample(a->frames + i, t, a->duration);
         presentations[i] = (Viewport){round(p.x), round(p.y), round(p.width), round(p.height)};
     }
     int whites = 0, expected_whites = 0;
@@ -323,23 +451,41 @@ static void check_pixels(OSWindow *w, const color_type *backgrounds, double t) {
         memcpy(expected, source_pixels + 4 * (y * width + x), 4);
         if (x >= central.left && x < central.right && y >= central.top && y < central.bottom) {
             rgba(options.background, opacity, expected);
+            bool focus = a->style == PANE_ANIMATION_FOCUS && a->previous_texture_id;
+            if (focus) {
+                double p = pane_animation_ease(t, a->duration);
+                for (unsigned channel = 0; channel < 4; channel++)
+                    expected[channel] = (unsigned char)round(previous_pixels[4 * (y * width + x) + channel] * (1 - p) +
+                        expected[channel] * p);
+            }
             // The chosen zoom pane must win all overlap from t=0, regardless
             // of its position in the layout's frame array.
             for (unsigned layer = 0; layer < 2; layer++) for (size_t i = 0; i < a->count; i++) {
                 if ((a->frames[i].id == a->foreground_id) != (layer == 1)) continue;
                 PaneAnimationFrame *f = a->frames + i;
+                bool fading = focus && f->id != a->foreground_id;
                 Viewport p = presentations[i];
                 int dx = x - p.left, dy = y - p.top;
                 if (dx < 0 || dy < 0 || dx >= p.width || dy >= p.height) continue;
+                unsigned char under[4]; memcpy(under, expected, 4);
                 rgba(backgrounds[i], opacity, expected);
-                int sx = (int)f->target.x + dx, sy = (int)f->target.y + dy;
-                if (dx < f->target.width && dy < f->target.height && sx >= 0 && sx < width && sy >= 0 && sy < height)
+                // Reveal clips stationary final-layout content; the other
+                // styles move the original-sized content with the pane.
+                int sx = f->style == PANE_ANIMATION_REVEAL ? x : (int)f->target.x + dx;
+                int sy = f->style == PANE_ANIMATION_REVEAL ? y : (int)f->target.y + dy;
+                if (sx >= f->target.x && sy >= f->target.y && sx < f->target.x + f->target.width &&
+                    sy < f->target.y + f->target.height && sx >= 0 && sx < width && sy >= 0 && sy < height)
                     memcpy(expected, source_pixels + 4 * (sy * width + sx), 4);
+                if (fading) {
+                    double progress = pane_animation_ease(t, a->duration);
+                    for (unsigned channel = 0; channel < 4; channel++)
+                        expected[channel] = (unsigned char)round(under[channel] * (1 - progress) + expected[channel] * progress);
+                }
             }
         }
         unsigned char *v = pixels + 4 * ((height - 1 - y) * width + x);
         bool white = v[0] > 250 && v[1] > 250 && v[2] > 250;
-        bool marker = expected[0] == 255 && expected[1] == 255 && expected[2] == 255;
+        bool marker = expected[0] > 250 && expected[1] > 250 && expected[2] > 250;
         require(marker == white, "glyph pixels were scaled, filtered or clipped incorrectly");
         whites += white; expected_whites += marker;
         for (int channel = 0; channel < 4; channel++) if (abs(v[channel] - expected[channel]) > 2)
@@ -515,6 +661,7 @@ int main(void) {
         {{15,10,20,15}, {20,20,60,45}}, // Clip part of the glyph.
     };
     const double times[] = {0, .025, .08, .16, .35};
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_FOCUS; style++)
     for (unsigned srgb = 0; srgb < 2; srgb++) for (unsigned translucent = 0; translucent < 2; translucent++)
     for (unsigned c = 0; c <= arraysz(pairs) + 2; c++) {
         global_state.supports_framebuffer_srgb = srgb;
@@ -532,16 +679,28 @@ int main(void) {
             // Exercise a zoom pane both before and after its sibling in order.
             frames[0].from = frames[1].from = (PaneAnimationRect){8,16,130,90};
         }
-        for (unsigned i = 0; i < arraysz(frames); i++)
+        for (unsigned i = 0; i < arraysz(frames); i++) {
+            frames[i].style = style;
             frames[i].position_spring = frames[i].size_spring = pane_animation_spring(pane_animation_damping(80, 6.8, 0));
+            if (style != PANE_ANIMATION_SPRING) {
+                double previous = 0;
+                for (unsigned step = 0; step <= 100; step++) {
+                    double p = pane_animation_ease(.35 * step / 100, .35);
+                    require(p >= previous && p <= 1, "non-spring motion bounced or overshot");
+                    previous = p;
+                }
+                require(previous == 1, "non-spring motion did not reach its target");
+            }
+        }
         OSWindow w = {.viewport_width=width - 1, .viewport_height=height - 1,
-            .pane_animation={.active=true, .frames=frames, .count=two_panes ? 2 : 1, .duration=.35,
-                             .foreground_id=zoom_overlap ? (c == arraysz(pairs) + 1 ? 1 : 2) : 0}};
+            .pane_animation={.active=true, .frames=frames, .count=two_panes ? 2 : 1, .duration=.35, .style=style,
+                             .foreground_id=zoom_overlap ? (c == arraysz(pairs) + 1 ? 1 : 2) : 1}};
         // Exercise size-mismatch recreation using only small attachments.
         prepare_pane_animation_target(&w); w.pane_animation.content_valid = true;
         w.viewport_width = width; w.viewport_height = height;
         prepare_pane_animation_target(&w);
         require(!w.pane_animation.content_valid, "resizing retained stale cached content");
+        if (style == PANE_ANIMATION_FOCUS) capture_previous(&w);
         GLuint texture = w.pane_animation.texture_id, target = w.pane_animation.framebuffer_id;
         glBindTexture(GL_TEXTURE_2D, texture);
         GLint format, tw, th;
@@ -572,6 +731,7 @@ int main(void) {
         w.pane_animation.active = false;
         draw_pane_animation(&w, &tab, .35);
         require(!w.pane_animation.content_valid, "inactive animation retained valid cached content");
+        require(!w.pane_animation.previous_texture_id, "finished focus transition retained its snapshot");
         free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
     }
     for (unsigned srgb = 0; srgb < 2; srgb++) for (unsigned translucent = 0; translucent < 2; translucent++) {
@@ -579,7 +739,7 @@ int main(void) {
         opacity = translucent ? .5f : 1.f;
         check_content_refresh(vao);
     }
-    puts("Glyph clipping, two panes, RGB, sRGB, alpha, outside strips, cache reuse, partial output/cursor and full refresh passed");
+    puts("Spring/Smooth/Reveal/Focus: unscaled glyphs, clipping, two panes, RGB, sRGB, alpha, fades, cache reuse and live refresh passed");
     glDeleteFramebuffers(1, &framebuffer); glDeleteTextures(1, &output); glDeleteVertexArrays(1, &vao);
     for (int p = 0; p < 2; p++) {
         glDeleteShader(shader_ids[p][0]); glDeleteShader(shader_ids[p][1]); glDeleteProgram(programs[p]);

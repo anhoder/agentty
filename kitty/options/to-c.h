@@ -170,6 +170,16 @@ hyperlink_target_position(PyObject *x) {
     return HYPERLINK_TARGET_TOP;
 }
 
+static inline PaneAnimationStyle
+window_zoom_animation(PyObject *x) {
+    const char *name = PyUnicode_AsUTF8(x);
+    if (!name) return PANE_ANIMATION_SPRING;
+    if (strcmp(name, "smooth") == 0) return PANE_ANIMATION_SMOOTH;
+    if (strcmp(name, "reveal") == 0) return PANE_ANIMATION_REVEAL;
+    if (strcmp(name, "focus") == 0) return PANE_ANIMATION_FOCUS;
+    return PANE_ANIMATION_SPRING;
+}
+
 static inline BackgroundImageLayout
 bglayout(PyObject *layout_name) {
     const char *name = PyUnicode_AsUTF8(layout_name);

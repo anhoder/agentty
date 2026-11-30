@@ -9,6 +9,10 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- macOS: Add configurable Smooth, Reveal and Focus Zoom transitions with
+  :opt:`window_zoom_animation`, retaining Spring as the default. Text and images
+  stay at their original pixel size in every style.
+
 - macOS: During pane spring transitions, preserve unchanged pane contents when
   refreshing ordinary opaque terminals. Global visual changes and composited
   effects continue to refresh the complete cached frame.

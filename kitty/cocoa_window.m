@@ -575,6 +575,8 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
                    !osw->live_resize.in_progress && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     osw->suppress_pane_animation = false;
     bool compatible = a->tab_id == tab->id && a->width == osw->viewport_width && a->height == osw->viewport_height;
+    bool stack_layout = strcmp(tab->layout_name, "stack") == 0;
+    bool zoom_changed = compatible && a->stack_layout != stack_layout;
     bool was_active = a->active;
     if (!enabled || !compatible || at - a->started_at >= a->duration) a->active = false;
     if (!a->active) a->content_valid = false;
@@ -588,6 +590,7 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
         visible++;
     }
     changed |= visible != a->count;
+    changed |= zoom_changed;
     if (changed || !compatible) {
         a->content_valid = false;
         // Reuse two geometry arrays so retargeting never overwrites an old frame
@@ -600,6 +603,10 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
         }
         size_t n = 0;
         bool animate = enabled && compatible && a->count && visible;
+        PaneAnimationStyle style = zoom_changed ? OPT(window_zoom_animation) : PANE_ANIMATION_SPRING;
+        // Capture the displayed frame once, before the final layout overwrites
+        // the live content attachment. Retargeting captures the current view.
+        a->capture_previous = animate && style == PANE_ANIMATION_FOCUS;
         double scale = MAX(1., [(NSWindow *)glfwGetCocoaWindow(osw->handle) backingScaleFactor]);
         for (unsigned i = 0; i < tab->num_windows; i++) {
             Window *w = tab->windows + i;
@@ -626,6 +633,7 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
             double dy = fabs(rect.y + rect.height / 2. - start.y - start.height / 2.);
             a->next_frames[n++] = (PaneAnimationFrame){
                 .id = w->id, .from = start, .target = rect,
+                .style = style,
                 .position_spring = pane_animation_spring(MAX(pane_animation_damping(dx, bounce, maximum), pane_animation_damping(dy, bounce, maximum))),
                 .size_spring = pane_animation_spring(MAX(pane_animation_damping(fabs(rect.width - start.width), bounce, maximum),
                                                        pane_animation_damping(fabs(rect.height - start.height), bounce, maximum))),
@@ -648,6 +656,8 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
         // stack/zoom. Keep it stable if focus changes during the transition.
         a->foreground_id = tab->active_window < tab->num_windows ? tab->windows[tab->active_window].id : 0;
         a->active = animate;
+        a->style = style;
+        a->stack_layout = stack_layout;
         a->started_at = at;
         a->duration = OPT(window_jelly_duration);
         a->tab_id = tab->id;

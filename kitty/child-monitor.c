@@ -1294,6 +1294,7 @@ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images) {
         make_os_window_context_current(w);
         free_texture(&a->texture_id);
         if (a->framebuffer_id) free_framebuffer(&a->framebuffer_id);
+        if (a->previous_texture_id) free_texture(&a->previous_texture_id);
         a->content_valid = false;
     }
     if (a->texture_id)

@@ -669,6 +669,7 @@ destroy_os_window_item(OSWindow *w) {
     if (w->persist_fbo_id) free_framebuffer(&w->persist_fbo_id);
     if (w->pane_animation.texture_id) free_texture(&w->pane_animation.texture_id);
     if (w->pane_animation.framebuffer_id) free_framebuffer(&w->pane_animation.framebuffer_id);
+    if (w->pane_animation.previous_texture_id) free_texture(&w->pane_animation.previous_texture_id);
     free(w->pane_animation.frames);
     free(w->pane_animation.next_frames);
     free(w->pointer_map.data);

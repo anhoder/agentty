@@ -2127,6 +2127,29 @@ untouched. Set to zero (the default) for no limit.
 )
 
 opt(
+    'window_zoom_animation',
+    'spring',
+    choices=('spring', 'smooth', 'reveal', 'focus'),
+    ctype='window_zoom_animation',
+    long_text="""
+macOS: Animation used when entering or leaving the stack layout (Zoom).
+:code:`spring` preserves the existing spring transition and rebound settings.
+:code:`smooth` moves and reveals the pane with a non-bouncing ease-out.
+:code:`reveal` keeps the final pane contents stationary while its clipping
+bounds expand or contract. :code:`focus` smoothly expands or contracts the
+focused pane while the other panes fade out or in.
+
+Text and images keep their original pixel size in every style. The duration
+is controlled by :opt:`window_jelly_duration`; rebound options only affect
+:code:`spring`. Other layout changes continue to use spring transitions.
+Reloading the configuration changes the style for the next Zoom transition.
+:opt:`window_jelly_enabled`, a zero duration, and the macOS Reduce Motion
+setting disable all these animations. This option has no effect on other
+platforms.
+""",
+)
+
+opt(
     'resize_debounce_time',
     '0.1 0.5',
     option_type='resize_debounce_time',

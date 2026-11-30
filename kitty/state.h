@@ -88,6 +88,7 @@ typedef struct Options {
     monotonic_t repaint_delay, input_delay;
     double window_jelly_duration, window_jelly_bounce, window_jelly_bounce_max;
     bool window_jelly_enabled;
+    PaneAnimationStyle window_zoom_animation;
     struct {
         bool on_cross, on_drop;
     } focus_follows_mouse;

@@ -47,6 +47,7 @@ choices_for_window_logo_position = choices_for_placement_strategy
 choices_for_window_title_bar = typing.Literal['top', 'bottom']
 choices_for_window_title_bar_align = typing.Literal['left', 'center', 'right']
 choices_for_window_title_watermark = typing.Literal['none', 'top-left', 'top', 'top-right', 'left', 'center', 'right', 'bottom-left', 'bottom', 'bottom-right']
+choices_for_window_zoom_animation = typing.Literal['spring', 'smooth', 'reveal', 'focus']
 
 option_names = (
     'action_alias',
@@ -551,6 +552,7 @@ option_names = (
     'window_title_watermark_min_windows',
     'window_title_watermark_opacity',
     'window_title_watermark_template',
+    'window_zoom_animation',
 )
 
 
@@ -786,6 +788,7 @@ class Options:
     window_title_watermark_min_windows: int = 1
     window_title_watermark_opacity: float = 0.4
     window_title_watermark_template: str = '{title}'
+    window_zoom_animation: choices_for_window_zoom_animation = 'spring'
     action_alias: dict[str, str] = {}
     detect_url_regex: dict[str, str] = {}
     env: dict[str, str] = {}
