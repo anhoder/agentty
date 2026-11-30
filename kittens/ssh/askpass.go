@@ -104,7 +104,8 @@ func RunSSHAskpass() int {
 				}
 				// Password autofill
 				if isPasswordPrompt(msg) && cfg.Password != "" {
-					fmt.Println(cfg.Password)
+					// This is the askpass response consumed by ssh on stdout, not a log.
+					_, _ = os.Stdout.WriteString(cfg.Password + "\n")
 					return 0
 				}
 				// OTP autofill

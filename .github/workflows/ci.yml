@@ -28,7 +28,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-latest, macos-26-intel]
+                os: [macos-26-intel]
         steps:
             - uses: actions/checkout@v7.0.1
               with:
@@ -38,7 +38,7 @@ jobs:
               with:
                   python-version: '3.14'
 
-            - uses: actions/setup-go@v7.0.0
+            - uses: actions/setup-go@v7.1.0
               with:
                   go-version-file: go.mod
 

@@ -4,18 +4,42 @@ image:./docs/_static/agentty.jpg["preview", link="https://github.com/anhoder/age
 
 ---
 
-If you live in the terminal, *kitty* is made for **you**!
-
-See https://sw.kovidgoyal.net/kitty/[the kitty website].
-
 image:https://github.com/anhoder/agentty/actions/workflows/ci.yml/badge.svg["Unit tests", link="https://github.com/anhoder/agentty/actions/workflows/ci.yml"]
+
+== Installation
+
+macOS via Homebrew:
+
+[source,sh]
+----
+brew install --cask anhoder/repo/agentty
+----
+
+Or tap the repository first:
+
+[source,sh]
+----
+brew tap anhoder/repo
+brew install --cask agentty
+----
+
+Nightly builds are available from the same tap:
+
+[source,sh]
+----
+brew install --cask anhoder/repo/agentty-nightly
+brew update && brew upgrade --cask agentty-nightly
+----
+
+The stable cask follows GitHub releases; the nightly cask always fetches the current nightly build. Both install `kitty.app` and conflict with the official kitty cask. The builds are unsigned and not notarized; the casks remove the quarantine attribute on install.
 
 == GitHub Actions
 
-* `CI`: Python and Go unit tests on Linux and macOS for pushes to `master` and pull requests targeting it. Older runs are cancelled when new commits arrive.
+* `CI`: Python and Go unit tests on macOS for pushes to `master` and pull requests targeting it. Older runs are cancelled when new commits arrive.
 * `Build`: unsigned universal macOS DMGs for `v*` tags and daily nightly builds at 18:00 UTC (02:00 China Standard Time). Both workflows can also be started manually; manual builds must select `master` or a `v*` tag.
 * Tag builds upload their DMG to the matching GitHub Release. Scheduled and manual branch builds update the `nightly` prerelease and its tag to the built commit. Download them from https://github.com/anhoder/agentty/releases[Releases].
-* DMG builds use `make macos-app-deps` and `make macos-app`, including the packaged application's tests. Signing and notarization are disabled; no personal certificate or release token is required beyond the workflow's `GITHUB_TOKEN`.
+* Tag releases and nightly builds update the casks in https://github.com/anhoder/homebrew-repo[anhoder/homebrew-repo] when the optional `HOMEBREW_TAP_TOKEN` secret is configured; the token needs Contents: write access to that repository. Sync a local clone of the tap with `git pull`.
+* DMG builds use `make macos-app-deps` and `make macos-app`, including the packaged application's tests. Signing and notarization are disabled; no personal certificate is required beyond the workflow's `GITHUB_TOKEN` and the optional `HOMEBREW_TAP_TOKEN` used for tap updates.
 
 == Upstream resources
 

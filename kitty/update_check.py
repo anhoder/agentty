@@ -1,20 +1,22 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2019, Kovid Goyal <kovid at kovidgoyal.net>
 
+import json
 import os
 import subprocess
 import time
 from contextlib import suppress
 from typing import NamedTuple
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .config import atomic_save
-from .constants import Version, cache_dir, clear_handled_signals, kitty_exe, version, website_url
+from .constants import Version, cache_dir, clear_handled_signals, kitty_exe, version
 from .fast_data_types import add_timer, get_boss, monitor_pid
 from .utils import log_error, open_url
 
-CHANGELOG_URL = website_url('changelog')
-RELEASED_VERSION_URL = website_url() + 'current-version.txt'
+FORK_RELEASES_URL = 'https://github.com/anhoder/agentty/releases'
+CHANGELOG_URL = FORK_RELEASES_URL
+RELEASED_VERSION_URL = 'https://api.github.com/repos/anhoder/agentty/releases/latest'
 CHECK_INTERVAL = 24 * 60 * 60.0
 
 
@@ -35,23 +37,51 @@ def version_notification_log() -> str:
     return os.path.join(cache_dir(), 'new-version-notifications-1.txt')
 
 
+def format_version(v: Version) -> str:
+    parts = [v.major, v.minor, v.patch]
+    if v.fork:
+        parts.append(v.fork)
+    return '.'.join(map(str, parts))
+
+
 def notify_new_version(release_version: Version) -> None:
-    get_boss().notification_manager.send_new_version_notification('.'.join(map(str, release_version)))
+    get_boss().notification_manager.send_new_version_notification(format_version(release_version))
+
+
+def release_version_from_tag(tag: str) -> str:
+    """Return the version encoded in a fork release tag.
+
+    Fork tags look like v0.51.0-agentty.1; the fork counter becomes the fourth
+    version component so that every fork release can trigger an update.
+    """
+    if tag.startswith('v'):
+        tag = tag[1:]
+    base, sep, suffix = tag.partition('-')
+    parts = base.split('.')
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return '0.0.0'
+    if sep:
+        fork = suffix.rpartition('.')[2]
+        if fork.isdigit():
+            return f'{base}.{fork}'
+    return base
 
 
 def get_released_version() -> str:
     try:
-        raw = urlopen(RELEASED_VERSION_URL).read().decode('utf-8').strip()
+        req = Request(RELEASED_VERSION_URL, headers={'User-Agent': 'agentty-update-check', 'Accept': 'application/vnd.github+json'})
+        with urlopen(req, timeout=10) as f:
+            release = json.load(f)
+        return release_version_from_tag(str(release.get('tag_name') or ''))
     except Exception:
-        raw = '0.0.0'
-    return str(raw)
+        return '0.0.0'
 
 
 def parse_line(line: str) -> Notification:
     parts = line.split(',')
     version, timestamp, count = parts
     parts = version.split('.')
-    v = Version(int(parts[0]), int(parts[1]), int(parts[2]))
+    v = Version(*map(int, parts))
     return Notification(v, float(timestamp), int(count))
 
 
@@ -68,7 +98,7 @@ def read_cache() -> dict[Version, Notification]:
     return notified_versions
 
 
-def already_notified(version: tuple[int, int, int]) -> bool:
+def already_notified(version: Version) -> bool:
     notified_versions = read_cache()
     return version in notified_versions
 
@@ -83,7 +113,7 @@ def save_notification(version: Version) -> None:
     lines = []
     for version in sorted(notified_versions):
         n = notified_versions[version]
-        lines.append('{},{},{}'.format('.'.join(map(str, n.version)), n.time_of_last_notification, n.notification_count))
+        lines.append('{},{},{}'.format(format_version(n.version), n.time_of_last_notification, n.notification_count))
     atomic_save('\n'.join(lines).encode('utf-8'), version_notification_log())
 
 

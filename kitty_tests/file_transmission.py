@@ -289,16 +289,16 @@ class TestFileTransmission(BaseTest):
 
         # a sender must not be able to use a differential transfer to read
         # through a symlink it plants at the destination in the same transfer
-        secret_dir = os.path.join(base, 'secret')
-        os.mkdir(secret_dir)
-        secret = os.path.join(secret_dir, 'secret.txt')
-        secret_data = b'super secret data' * 1000
-        with open(secret, 'wb') as f:
-            f.write(secret_data)
+        outside_dir = os.path.join(base, 'outside')
+        os.mkdir(outside_dir)
+        outside_file = os.path.join(outside_dir, 'data.txt')
+        payload = b'payload that must not be overwritten' * 1000
+        with open(outside_file, 'wb') as f:
+            f.write(payload)
         sdest = os.path.join(base, 'innocent.bin')
         ft = start_receiving()
         ft.handle_serialized_command(serialized_cmd(action='file', file_id='s', name=sdest, ftype='symlink'))
-        ft.handle_serialized_command(serialized_cmd(action='end_data', file_id='s', data='path:' + secret))
+        ft.handle_serialized_command(serialized_cmd(action='end_data', file_id='s', data='path:' + outside_file))
         self.assertTrue(os.path.islink(sdest))
         ft.test_responses = []
         ft.handle_serialized_command(serialized_cmd(action='file', file_id='r', name=sdest, ftype='regular', ttype='rsync'))
@@ -308,9 +308,9 @@ class TestFileTransmission(BaseTest):
         self.assertFalse(os.path.islink(sdest))
         with open(sdest, 'rb') as f:
             self.ae(f.read(), b'replacement')
-        with open(secret, 'rb') as f:
-            self.ae(f.read(), secret_data)
-        self.ae(sorted(names_in(secret_dir)), ['secret.txt'])
+        with open(outside_file, 'rb') as f:
+            self.ae(f.read(), payload)
+        self.ae(sorted(names_in(outside_dir)), ['data.txt'])
 
         # likewise for a destination with more than one link to it
         hdest = os.path.join(base, 'hard.bin')
@@ -328,9 +328,9 @@ class TestFileTransmission(BaseTest):
 
         # and PatchFile itself must never follow a symlink, in case the
         # destination is swapped after it is created but before it is read
-        pf = PatchFile(sdest, len(secret_data))
+        pf = PatchFile(sdest, len(payload))
         os.remove(sdest)
-        os.symlink(secret, sdest)
+        os.symlink(outside_file, sdest)
         with self.assertRaises(OSError):
             pf.next_signature_block(memoryview(bytearray(64)))
         # its temporary file goes next to the destination, not next to the

@@ -55,9 +55,12 @@ appname = re.search(r"^appname: str = '([^']+)'", constants, re.MULTILINE).group
 version = tuple(
     map(
         int,
-        re.search(  # type: ignore
-            r'^version: Version = Version\((\d+), (\d+), (\d+)\)', constants, re.MULTILINE
-        ).group(1, 2, 3),
+        filter(
+            None,
+            re.search(  # type: ignore
+                r'^version: Version = Version\((\d+), (\d+), (\d+)(?:, (\d+))?\)', constants, re.MULTILINE
+            ).groups(),
+        ),
     )
 )
 _plat = sys.platform.lower()

@@ -396,9 +396,9 @@ parse_cli_loop(CLISpec *spec, bool save_original_argv, int argc, char **argv) {
         copy[argc] = NULL;
         for (int i = 0; i < argc; i++) {
             size_t len = strlen(argv[i]);
-            copy[i] = alloc_for_cli(spec, len);
+            copy[i] = alloc_for_cli(spec, len + 1);
             if (!copy[i]) OOM;
-            memcpy(copy[i], argv[i], len);
+            memcpy(copy[i], argv[i], len + 1);
         }
         spec->original_argv = argv;
         argv = copy;
