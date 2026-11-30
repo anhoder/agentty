@@ -9,6 +9,10 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- macOS: During pane spring transitions, preserve unchanged pane contents when
+  refreshing ordinary opaque terminals. Global visual changes and composited
+  effects continue to refresh the complete cached frame.
+
 - Agents: Keep different tabs in separate sidebar groups after restoring a
   session and opening new tabs, including sessions with duplicate saved tab IDs.
 

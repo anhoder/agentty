@@ -914,6 +914,7 @@ prepare_to_render_os_window(
     bool scan_for_animated_images) {
 #define TD os_window->tab_bar_render_data
     bool needs_render = os_window->needs_render || os_window->tabs[os_window->active_tab].border_rects.is_dirty;
+    bool full_content_render = needs_render;
     os_window->needs_render = false;
     bool was_previously_rendered_with_layers = os_window->needs_layers;
     os_window->needs_layers =
@@ -929,7 +930,7 @@ prepare_to_render_os_window(
         zero_at_ptr(cri);
         cri->x = TD.screen->cursor->x;
         cri->y = TD.screen->cursor->y;
-        if (send_cell_data_to_gpu(TD.vao_idx, TD.screen, os_window, NULL)) needs_render = true;
+        if (send_cell_data_to_gpu(TD.vao_idx, TD.screen, os_window, NULL)) needs_render = full_content_render = true;
         os_window->needs_layers = os_window->needs_layers || screen_needs_rendering_in_layers(os_window, NULL, TD.screen);
     }
     if (OPT(mouse_hide.hide_wait) > 0 && !is_mouse_hidden(os_window)) {
@@ -952,7 +953,9 @@ prepare_to_render_os_window(
     for (unsigned int i = 0; i < tab->num_windows; i++) {
         Window *w = tab->windows + i;
 #define WD w->render_data
+        w->animation_content_dirty = false;
         if (w->visible && WD.screen) {
+            bool pane_needs_render = false;
             screen_check_pause_rendering(WD.screen, now);
             *num_visible_windows += 1;
             color_type window_bg =
@@ -966,14 +969,14 @@ prepare_to_render_os_window(
                     if (drag_scroll(w, os_window)) {
                         w->last_drag_scroll_at = now;
                         set_maximum_wait(ms_to_monotonic_t(20ll));
-                        needs_render = true;
+                        pane_needs_render = true;
                     } else w->last_drag_scroll_at = 0;
                 } else set_maximum_wait(now - w->last_drag_scroll_at);
             }
             bool is_active_window = i == tab->active_window;
             if (is_active_window) {
                 *active_window_id = w->id;
-                if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) needs_render = true;
+                if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) pane_needs_render = true;
                 WD.screen->cursor_render_info.is_focused = os_window->is_focused;
                 if (global_state.ime_used && os_window->is_focused) sync_ime_position_with_cursor(os_window, w);
                 set_os_window_title_from_window(w, os_window);
@@ -1007,7 +1010,7 @@ prepare_to_render_os_window(
                     }
                     bool was_rendering = tab->cursor_trail.needs_render;
                     if (update_cursor_trail(&tab->cursor_trail, w, now, os_window)) {
-                        needs_render = true;
+                        needs_render = full_content_render = true;
                         // A max wait of zero causes key input processing to be
                         // slow so handle the case of OPT(repaint_delay) == 0, see https://github.com/kovidgoyal/kitty/pull/8066
                         set_maximum_wait(MAX(OPT(repaint_delay), ms_to_monotonic_t(1ll)));
@@ -1022,11 +1025,11 @@ prepare_to_render_os_window(
                 }
             } else {
                 if (WD.screen->cursor_render_info.render_even_when_unfocused) {
-                    if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) needs_render = true;
+                    if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) pane_needs_render = true;
                     WD.screen->cursor_render_info.is_focused = false;
                 } else {
                     if (WD.screen->sgr_blink_was_used) {
-                        if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) needs_render = true;
+                        if (collect_cursor_info(&WD.screen->cursor_render_info, w, now, os_window)) pane_needs_render = true;
                         WD.screen->cursor_render_info.is_focused = false;
                     } else {
                         WD.screen->cursor_render_info.text_blink_opacity = 1;
@@ -1036,25 +1039,31 @@ prepare_to_render_os_window(
             }
             if (scan_for_animated_images) {
                 monotonic_t min_gap;
-                if (scan_active_animations(WD.screen->grman, now, &min_gap, true)) needs_render = true;
+                if (scan_active_animations(WD.screen->grman, now, &min_gap, true)) pane_needs_render = true;
                 if (min_gap < MONOTONIC_T_MAX) {
                     global_state.check_for_active_animated_images = true;
                     set_maximum_wait(min_gap);
                 }
             }
-            if (send_cell_data_to_gpu(WD.vao_idx, WD.screen, os_window, w)) needs_render = true;
+            // Border and padding colors can change without dirtying any cells.
+            ColorProfile *cp = WD.screen->paused_rendering.expires_at ? &WD.screen->paused_rendering.color_profile : WD.screen->color_profile;
+            if (cp->dirty) full_content_render = true;
+            if (send_cell_data_to_gpu(WD.vao_idx, WD.screen, os_window, w)) pane_needs_render = true;
             // Must be after send_cell_data_to_gpu() as that updates the graphics layers, which
             // determine whether there are images that need rendering in layers. Otherwise, a newly
             // placed image is not drawn until something else causes a re-render, see #10875
             os_window->needs_layers = os_window->needs_layers || screen_needs_rendering_in_layers(os_window, w, WD.screen);
-            if (WD.screen->start_visual_bell_at | WD.screen->start_drag_overlay_at) needs_render = true;
-            if (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state == PROGRESS_STATE_INDETERMINATE) needs_render = true;
+            if (WD.screen->start_visual_bell_at | WD.screen->start_drag_overlay_at) pane_needs_render = true;
+            if (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state == PROGRESS_STATE_INDETERMINATE) pane_needs_render = true;
             // Prepare window title bar screen data for GPU
             WindowRenderData *trd = &w->window_title_render_data;
             if (trd->screen && trd->geometry.bottom > trd->geometry.top && trd->geometry.right > trd->geometry.left) {
                 trd->screen->cursor_render_info.is_visible = false;
-                if (send_cell_data_to_gpu(trd->vao_idx, trd->screen, os_window, NULL)) needs_render = true;
+                if (trd->screen->color_profile->dirty) full_content_render = true;
+                if (send_cell_data_to_gpu(trd->vao_idx, trd->screen, os_window, NULL)) pane_needs_render = true;
             }
+            w->animation_content_dirty = pane_needs_render;
+            needs_render |= pane_needs_render;
         }
     }
     if (OPT(cursor_stop_blinking_after) > 0) {
@@ -1080,7 +1089,7 @@ prepare_to_render_os_window(
         monotonic_t min_step = update_custom_shader_animations(events, now, os_window);
         os_window->shader_anim_event_registry = 0;
         if (os_window->shader_anim.has_active_shaders) os_window->needs_layers = true;
-        if (custom_shader_needs_render(&before, &os_window->shader_anim, events, now)) needs_render = true;
+        if (custom_shader_needs_render(&before, &os_window->shader_anim, events, now)) needs_render = full_content_render = true;
         // Wake up for the next animation frame and for the moment a duration
         // bounded animation expires. Static groups (animation_step 0) have
         // min_step == MONOTONIC_T_MAX and so schedule no periodic wakeup.
@@ -1092,12 +1101,17 @@ prepare_to_render_os_window(
     // All content producers above still run on every animation tick. Only the
     // geometry wakeup is excluded from the ordinary content-dirty signal.
     PaneAnimation *a = &os_window->pane_animation;
-    a->reuse_content = a->active && a->content_valid && !needs_render &&
+    a->reuse_content = a->active && a->content_valid && !needs_render && !full_content_render &&
         was_previously_rendered_with_layers == os_window->needs_layers;
+    // Only the direct, opaque cell pass replaces pixels independently. Layered
+    // effects and rounded masks must rebuild their underlay before compositing.
+    a->partial_content = a->active && a->content_valid && !full_content_render &&
+        !was_previously_rendered_with_layers && !os_window->needs_layers &&
+        !tab->border_rects.num_rounded_rects && !a->overlapping_content;
     if (a->active && !USE_RENDER_FRAMES) set_maximum_wait(MAX(OPT(repaint_delay), ms_to_monotonic_t(1ll)));
     if (animation_needs_render) return true;
 #endif
-    return needs_render || was_previously_rendered_with_layers != os_window->needs_layers;
+    return needs_render || full_content_render || was_previously_rendered_with_layers != os_window->needs_layers;
 }
 
 static void
@@ -1153,10 +1167,13 @@ render_prepared_os_window_content(
     Tab *tab = os_window->tabs + os_window->active_tab;
     Window *active_window = NULL;
     setup_os_window_for_rendering(os_window, tab, NULL, true, now);
+    bool partial = os_window->pane_animation.partial_content;
     BorderRects *br = &tab->border_rects;
-    draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
-    br->is_dirty = false;
-    if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
+    if (!partial) {
+        draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+        br->is_dirty = false;
+        if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
+    }
     unsigned int num_of_visible_windows = 0;
     for (unsigned int i = 0; i < tab->num_windows; i++) {
         if (tab->windows[i].visible) num_of_visible_windows++;
@@ -1166,6 +1183,7 @@ render_prepared_os_window_content(
         if (w->visible && WD.screen) {
             bool is_active_window = i == tab->active_window;
             if (is_active_window) active_window = w;
+            if (partial && !w->animation_content_dirty) continue;
             draw_cells(&WD, os_window, is_active_window, false, num_of_visible_windows == 1, w, NULL, now);
             if (WD.screen->start_visual_bell_at | WD.screen->start_drag_overlay_at) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
             if (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state == PROGRESS_STATE_INDETERMINATE) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
@@ -1174,7 +1192,7 @@ render_prepared_os_window_content(
                 draw_cells(trd, os_window, i == tab->active_window, true, false, NULL, w, now);
         }
     }
-    draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+    if (!partial) draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
     return active_window;
 }
 
@@ -1299,7 +1317,10 @@ render_os_window(OSWindow *w, monotonic_t now, bool scan_for_animated_images) {
     if (w->last_active_window_id != active_window_id || w->last_active_tab != w->active_tab || w->focused_at_last_render != w->is_focused)
         needs_render = force_content_render = true;
     if (w->render_calls < 3 && background_image_for_os_window(w) != NULL) needs_render = force_content_render = true;
-    if (force_content_render) w->pane_animation.reuse_content = false;
+    if (force_content_render) {
+        w->pane_animation.reuse_content = false;
+        w->pane_animation.partial_content = false;
+    }
     if (needs_render) render_prepared_os_window(w, active_window_id, active_window_bg, num_visible_windows, all_windows_have_same_bg, now, preview_window_id);
     if (w->is_focused) change_menubar_title(w->window_title);
     return needs_render;

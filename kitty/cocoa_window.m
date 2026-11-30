@@ -633,6 +633,15 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
         a->frames = a->next_frames;
         a->next_frames = previous;
         a->count = visible;
+        a->overlapping_content = false;
+        for (size_t i = 0; i < visible; i++) {
+            PaneAnimationRect r = a->frames[i].target;
+            for (size_t j = 0; j < i; j++) {
+                PaneAnimationRect s = a->frames[j].target;
+                if (r.x < s.x + s.width && s.x < r.x + r.width && r.y < s.y + s.height && s.y < r.y + r.height)
+                    a->overlapping_content = true;
+            }
+        }
         // Establish stacking before the first frame, including when leaving
         // stack/zoom. Keep it stable if focus changes during the transition.
         a->foreground_id = tab->active_window < tab->num_windows ? tab->windows[tab->active_window].id : 0;

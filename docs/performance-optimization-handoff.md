@@ -371,3 +371,13 @@ P1 实际独立原生实例（锁屏不影响显式 Python 布局调用）得到
 - 独立配置实例通过分屏、stack/tall 快速切换、持续输出、内部 framebuffer 截图和退出；包含不透明及 `background_opacity=0.75` / `northern-lights` / cursor trail 场景。已查看实际截图。首次探针因 macOS 默认关闭窗口不退出进程而超时，随后仅对独立实例开启 `macos_quit_when_last_window_closed=yes` 后通过，未修改生产行为。
 - 原生日志保留 IMK mach-port、child resize/kill 提示；实例正常退出，无 GL 错误。截图请求强制内容刷新，不作为纯几何帧缓存命中率或高刷帧率证据。没有有效 copy pass GPU 耗时，也没有新旧整帧耗时对照，故不承诺净 GPU/CPU 收益；新增离屏写入及 sRGB 采样转换的成本仍须纳入后续真实负载测量。
 - 证据保留在 `build/animation-{prepare,final-build,final-tests}.log` 和 `build/animation-smoke/`；临时微基准/原生 smoke 源码及微基准可执行程序已清理。未推送或部署安装版。
+
+## 14. 局部内容刷新（2026-11-30）
+
+- 接手时工作区无未提交改动；`7aa59f704` 已保存直接 FBO 输出、区域外条带恢复和 Zoom 叠放修正，未创建空检查点提交。在 `perf/pane-animation-compositing` 分支继续实施。
+- 不新增每 pane 纹理：复用每 OS window 的内容 FBO，将已有输出、光标、动态图像及标题脏信号归属到 pane。普通不透明、非分层且无圆角覆盖的动画内容刷新只绘制变脏 pane，保留静态 pane、tab bar 和边框像素。
+- 首帧、retarget、焦点/tab 变化、强制截图、调色板、全局重绘、重叠目标区域以及分层效果继续完整刷新。背景图、透明度、图片、光标拖尾和自定义 shader 不使用局部路径，避免在旧 underlay 上重复混合。
+- 原生像素回归扩展到真实内容 renderer 与合成器，覆盖局部输出、旧字形清除、光标变化、静态 sibling 保留和完整刷新。计数探针只报告绘制工作量，不把次数下降当作整帧 CPU/GPU 收益。
+- 最后生产代码修改后 `./dev.sh build` 成功；`./test.py --module pane_animation` 两项和 `./test.py macos_displaylink_scheduling` 一项通过。160×120 原生离屏探针中，双 pane 完整刷新为 2 次 pane 绘制 / 3 次装饰绘制，单 pane 局部刷新为 1 / 0；这是受控 renderer 工作量，不是整程序性能百分比。
+- 独立原生 smoke 覆盖不透明和 0.75 透明度 / negative shader：动态 counter 分别从 33→44、28→46，暂停输出后调色板变化前后文本相同；焦点变化和快速 retarget 完成，两个实例均退出 0。已查看运动中、retarget、palette 和 shader 的 framebuffer PNG，文字与颜色可见。截图帧会强制完整刷新，不能证明自然帧的局部缓存命中；分支收益证据来自离屏 renderer 探针。
+- 首次 smoke 的异步 RC socket 半关闭导致响应丢失，修正临时脚本后通过；未改生产 RC。日志保留 IMK mach-port 和退出时 child resize 提示，没有 GL 错误。证据在 `build/pane-local-{build,tests}.log` 与 `build/pane-local-smoke/run-20261130-095936-84728/`，临时 smoke 源码已删除；未部署安装版或推送。

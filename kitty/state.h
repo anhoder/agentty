@@ -323,6 +323,7 @@ typedef struct Window {
     double font_size_in_pts;
     bool font_size_override;
     bool visible;
+    bool animation_content_dirty;
     PyObject *title;
     WindowRenderData render_data;
     WindowRenderData window_title_render_data;

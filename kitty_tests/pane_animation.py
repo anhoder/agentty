@@ -131,6 +131,9 @@ class TestPaneAnimationPixels(BaseTest):
         helper_end = source.index('\n#endif', helper_start)
         start = source.index('static void\ndraw_pane_animation(')
         end = source.index('\n#endif', start)
+        monitor = (root / 'kitty/child-monitor.c').read_text()
+        content_start = monitor.index('static Window *\nrender_prepared_os_window_content(')
+        content_end = monitor.index('\nstatic void\nrender_prepared_os_window(', content_start)
         # Compile the real generated shader variants, including their uniform
         # metadata: a handwritten fragment shader would hide sRGB regressions.
         shaders = 'static const char *shader_sources[2][2] = {\n'
@@ -162,14 +165,42 @@ typedef unsigned color_type;
 typedef struct {color_type rgb;} DynamicColor;
 typedef struct {DynamicColor default_bg;} Colors;
 typedef struct {Colors overridden, configured;} ColorProfile;
-typedef struct {ColorProfile *color_profile;} Screen;
-typedef struct {unsigned long long id; struct {Screen *screen;} render_data;} Window;
-typedef struct {unsigned vao_idx;} BorderRects;
-typedef struct {BorderRects border_rects; unsigned num_windows; Window *windows;} Tab;
-typedef struct {PaneAnimation pane_animation; int viewport_width, viewport_height;} OSWindow;
 typedef struct {int left, top, right, bottom;} Region;
 typedef struct {int left, top, width, height;} Viewport;
-static struct {color_type background;} options = {0x193451};
+typedef struct {
+    ColorProfile *color_profile;
+    unsigned start_visual_bell_at, start_drag_overlay_at, progress_state;
+    int glyph_offset, cursor_offset;
+    bool cursor_visible;
+    color_type output_rgb;
+} Screen;
+typedef struct {Screen *screen; Region geometry;} WindowRenderData;
+typedef struct {
+    unsigned long long id;
+    WindowRenderData render_data, window_title_render_data;
+    bool visible, animation_content_dirty;
+} Window;
+typedef struct {unsigned vao_idx, num_border_rects; void *rect_buf; bool is_dirty;} BorderRects;
+typedef struct {BorderRects border_rects; unsigned num_windows, active_window; Window *windows;} Tab;
+typedef struct {
+    PaneAnimation pane_animation;
+    int viewport_width, viewport_height;
+    Tab *tabs;
+    unsigned active_tab, num_tabs;
+    bool has_too_few_tabs;
+    WindowRenderData tab_bar_render_data;
+} OSWindow;
+static struct {color_type background; unsigned progress_bar;} options = {.background=0x193451};
+#define TD os_window->tab_bar_render_data
+#define WD w->render_data
+#define PROGRESS_BAR_HIDDEN 0
+#define PROGRESS_STATE_INDETERMINATE 1
+#define ANIMATION_SAMPLE_WAIT .01
+static void set_maximum_wait(double t) {(void)t;}
+static void setup_os_window_for_rendering(OSWindow *, Tab *, Window *, bool, monotonic_t);
+static void draw_borders(unsigned, unsigned, void *, bool, color_type, unsigned, bool, OSWindow *);
+static void draw_rounded_borders(BorderRects *, color_type, unsigned, bool, OSWindow *);
+static void draw_cells(WindowRenderData *, OSWindow *, bool, bool, bool, Window *, Window *, monotonic_t);
 static struct {bool supports_framebuffer_srgb;} global_state;
 static GLuint programs[2], framebuffer, output_framebuffer;
 static const int width = 160, height = 120;
@@ -233,14 +264,21 @@ static void rgba(color_type rgb, float alpha, unsigned char *pixel) {
     pixel[2] = (unsigned char)round((rgb & 255) * alpha);
     pixel[3] = (unsigned char)round(255 * alpha);
 }
-static void paint_rect(int x, int y, int w, int h, color_type rgb, float alpha) {
+static void draw_rect(int x, int y, int w, int h, color_type rgb, float alpha) {
     unsigned char pixel[4]; rgba(rgb, alpha, pixel);
     enable_scissor_using_top_left_origin((Viewport){x, y, w, h}, height);
     glClearColor(pixel[0] / 255.f, pixel[1] / 255.f, pixel[2] / 255.f, pixel[3] / 255.f);
     glClear(GL_COLOR_BUFFER_BIT); disable_scissor();
+}
+static void expect_rect(int x, int y, int w, int h, color_type rgb, float alpha) {
+    unsigned char pixel[4]; rgba(rgb, alpha, pixel);
     for (int py = MAX(0, y); py < MIN(height, y + h); py++)
         for (int px = MAX(0, x); px < MIN(width, x + w); px++)
             memcpy(source_pixels + 4 * (py * width + px), pixel, 4);
+}
+static void paint_rect(int x, int y, int w, int h, color_type rgb, float alpha) {
+    draw_rect(x, y, w, h, rgb, alpha);
+    expect_rect(x, y, w, h, rgb, alpha);
 }
 static void paint_source(OSWindow *w, const color_type *backgrounds, int marker_offset) {
     bind_framebuffer_for_output(w->pane_animation.framebuffer_id);
@@ -317,6 +355,129 @@ static void check_pixels(OSWindow *w, const color_type *backgrounds, double t) {
         require(!memcmp(pixels + 4 * (y * width), source_pixels + 4 * ((height - 1 - y) * width), 4 * width),
                 "compositor modified its source framebuffer");
     require(glGetError() == GL_NO_ERROR, "OpenGL error in pane compositor");
+}
+// The renderer's terminal/border seams draw real pixels but never update the
+// expected cache. In particular, skipping the wrong pane cannot hide a failure.
+static unsigned outside_revision;
+static unsigned pane_draws, decoration_draws;
+static const color_type outside_colors[][4] = {
+    {0x526a91, 0xa46c39, 0x388b74, 0x8564ab},
+    {0x71985d, 0x645cab, 0xa26348, 0x427e9b},
+};
+static void setup_os_window_for_rendering(OSWindow *w, Tab *tab, Window *active, bool start, monotonic_t now) {
+    (void)tab; (void)active; (void)now;
+    require(start, "unexpected content renderer setup phase");
+    prepare_pane_animation_target(w);
+    set_framebuffer_to_use_for_output(w->pane_animation.framebuffer_id);
+    bind_framebuffer_for_output(0);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+}
+static void draw_borders(unsigned vao, unsigned count, void *rects, bool dirty, color_type bg,
+                         unsigned visible, bool same_bg, OSWindow *w) {
+    (void)vao; (void)count; (void)rects; (void)dirty; (void)bg; (void)visible; (void)same_bg; (void)w;
+    decoration_draws++;
+    draw_rect(0, 0, width, height, 0xff0000, 1);
+    draw_rect(0, central.bottom, width, height - central.bottom, outside_colors[outside_revision][1], opacity);
+    draw_rect(0, central.top, central.left, central.bottom - central.top, outside_colors[outside_revision][2], opacity);
+}
+static void draw_rounded_borders(BorderRects *rects, color_type bg, unsigned visible, bool same_bg, OSWindow *w) {
+    (void)rects; (void)bg; (void)visible; (void)same_bg; (void)w;
+    decoration_draws++;
+    draw_rect(central.right, central.top, width - central.right, central.bottom - central.top,
+              outside_colors[outside_revision][3], opacity);
+}
+static void draw_cells(WindowRenderData *rd, OSWindow *w, bool active, bool bar, bool only,
+                       Window *pane, Window *title, monotonic_t now) {
+    (void)active; (void)bar; (void)only; (void)pane; (void)title; (void)now;
+    if (rd == &w->tab_bar_render_data) {
+        decoration_draws++;
+        draw_rect(0, 0, width, central.top, outside_colors[outside_revision][0], opacity);
+        return;
+    }
+    pane_draws++;
+    Region r = rd->geometry;
+    Screen *s = rd->screen;
+    draw_rect(r.left, r.top, r.right - r.left, r.bottom - r.top, s->color_profile->overridden.default_bg.rgb, opacity);
+    draw_rect(r.left + s->glyph_offset, r.top + 8, 6, 10, 0xffffff, 1);
+    draw_rect(r.left + 2, r.top + 3, 5, 4, s->output_rgb, opacity);
+    if (s->cursor_visible) draw_rect(r.left + s->cursor_offset, r.top + 25, 3, 8, 0x41dce8, 1);
+}
+static void expect_pane(Region r, color_type bg, int glyph, color_type output, int cursor, bool cursor_visible) {
+    expect_rect(r.left, r.top, r.right - r.left, r.bottom - r.top, bg, opacity);
+    expect_rect(r.left + glyph, r.top + 8, 6, 10, 0xffffff, 1);
+    expect_rect(r.left + 2, r.top + 3, 5, 4, output, opacity);
+    if (cursor_visible) expect_rect(r.left + cursor, r.top + 25, 3, 8, 0x41dce8, 1);
+}
+static void check_content_refresh(GLuint vao) {
+    const color_type backgrounds[] = {0x5387b3, 0xad6d39};
+    ColorProfile profiles[] = {{.overridden.default_bg.rgb=0x5387b3}, {.overridden.default_bg.rgb=0xad6d39}};
+    Screen screens[] = {
+        {.color_profile=profiles, .glyph_offset=8, .cursor_offset=24, .cursor_visible=true, .output_rgb=0x91b75d},
+        {.color_profile=profiles + 1, .glyph_offset=8, .cursor_offset=24, .cursor_visible=true, .output_rgb=0x5b79c9},
+    };
+    Window windows[] = {
+        {.id=1, .visible=true, .render_data={.screen=screens, .geometry={18,24,63,84}}},
+        {.id=2, .visible=true, .render_data={.screen=screens + 1, .geometry={94,28,142,98}}},
+    };
+    Tab tab = {.border_rects.vao_idx=vao, .num_windows=2, .windows=windows};
+    PaneAnimationFrame frames[] = {
+        {.id=1, .from={8,16,58,80}, .target={18,24,45,60}},
+        {.id=2, .from={90,20,45,60}, .target={94,28,48,70}},
+    };
+    for (unsigned i = 0; i < arraysz(frames); i++)
+        frames[i].position_spring = frames[i].size_spring = pane_animation_spring(pane_animation_damping(80, 6.8, 0));
+    OSWindow w = {.viewport_width=width, .viewport_height=height, .tabs=&tab, .num_tabs=1,
+        .tab_bar_render_data.screen=screens,
+        .pane_animation={.active=true, .frames=frames, .count=2, .duration=.35}};
+    central = (Region){6, 12, width - 7, height - 9};
+    Region left = windows[0].render_data.geometry, right = windows[1].render_data.geometry;
+    for (unsigned tick = 0; tick < 5; tick++) {
+        w.pane_animation.partial_content = tick > 0 && tick < 4;
+        windows[0].animation_content_dirty = tick == 1 || tick == 2;
+        windows[1].animation_content_dirty = tick == 3;
+        if (tick == 1) {
+            screens[0].glyph_offset = 16; screens[0].output_rgb = 0x42bd78;
+            // Pending sibling changes must not replace its cached pixels yet.
+            screens[1].glyph_offset = 24; screens[1].output_rgb = 0xc8549d; screens[1].cursor_offset = 32;
+        } else if (tick == 2) screens[0].cursor_visible = false;
+        else if (tick == 3) tab.active_window = 1;
+        else if (tick == 4) {
+            screens[0].glyph_offset = 24; screens[0].output_rgb = 0xc87964;
+            screens[0].cursor_offset = 16; screens[0].cursor_visible = true;
+            screens[1].glyph_offset = 8; screens[1].output_rgb = 0x786ac8; screens[1].cursor_visible = false;
+        }
+        // Changed global decorations are retained during a local refresh, then
+        // updated on a full refresh even though neither pane is marked dirty.
+        outside_revision = tick != 0;
+        double t = .025 * tick;
+        pane_draws = decoration_draws = 0;
+        render_prepared_os_window_content(&w, backgrounds[tab.active_window], 2, false, t);
+        if (!global_state.supports_framebuffer_srgb && opacity == 1.f)
+            printf("Renderer workload tick %u (%s): %u pane cell draws, %u decoration draws\n", tick,
+                   w.pane_animation.partial_content ? "partial" : "full", pane_draws, decoration_draws);
+        if (tick == 0 || tick == 4) {
+            expect_rect(0, 0, width, height, 0xff0000, 1);
+            expect_rect(0, 0, width, central.top, outside_colors[outside_revision][0], opacity);
+            expect_rect(0, central.bottom, width, height - central.bottom, outside_colors[outside_revision][1], opacity);
+            expect_rect(0, central.top, central.left, central.bottom - central.top, outside_colors[outside_revision][2], opacity);
+            expect_rect(central.right, central.top, width - central.right, central.bottom - central.top,
+                        outside_colors[outside_revision][3], opacity);
+        }
+        if (tick == 0) {
+            expect_pane(left, backgrounds[0], 8, 0x91b75d, 24, true);
+            expect_pane(right, backgrounds[1], 8, 0x5b79c9, 24, true);
+        } else if (tick == 1) expect_pane(left, backgrounds[0], 16, 0x42bd78, 24, true);
+        else if (tick == 2) expect_pane(left, backgrounds[0], 16, 0x42bd78, 24, false);
+        else if (tick == 3) expect_pane(right, backgrounds[1], 24, 0xc8549d, 32, true);
+        else {
+            expect_pane(left, backgrounds[0], 24, 0xc87964, 16, true);
+            expect_pane(right, backgrounds[1], 8, 0x786ac8, 32, false);
+        }
+        poison_output();
+        draw_pane_animation(&w, &tab, t);
+        check_pixels(&w, backgrounds, t);
+    }
+    free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
 }
 int main(void) {
     CGLPixelFormatAttribute attrs[] = {kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
@@ -413,7 +574,12 @@ int main(void) {
         require(!w.pane_animation.content_valid, "inactive animation retained valid cached content");
         free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
     }
-    puts("Glyph clipping, two panes, midtone RGB, sRGB, alpha, outside strips, cache reuse and live refresh passed");
+    for (unsigned srgb = 0; srgb < 2; srgb++) for (unsigned translucent = 0; translucent < 2; translucent++) {
+        global_state.supports_framebuffer_srgb = srgb;
+        opacity = translucent ? .5f : 1.f;
+        check_content_refresh(vao);
+    }
+    puts("Glyph clipping, two panes, RGB, sRGB, alpha, outside strips, cache reuse, partial output/cursor and full refresh passed");
     glDeleteFramebuffers(1, &framebuffer); glDeleteTextures(1, &output); glDeleteVertexArrays(1, &vao);
     for (int p = 0; p < 2; p++) {
         glDeleteShader(shader_ids[p][0]); glDeleteShader(shader_ids[p][1]); glDeleteProgram(programs[p]);
@@ -426,9 +592,11 @@ int main(void) {
         build_dir.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='pane-pixels-', dir=build_dir) as directory:
             probe, executable = Path(directory) / 'probe.c', Path(directory) / 'probe'
-            probe.write_text(prelude + source[helper_start:helper_end] + source[start:end] + scenario)
+            probe.write_text(prelude + source[helper_start:helper_end] + source[start:end]
+                             + monitor[content_start:content_end] + scenario)
             result = subprocess.run(['clang', '-O2', '-I', str(root), str(probe), '-framework', 'OpenGL', '-o', str(executable)],
                                     capture_output=True, text=True)
             self.ae(result.returncode, 0, result.stdout + result.stderr)
             result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=20)
             self.ae(result.returncode, 0, result.stdout + result.stderr)
+            print(result.stdout, end='')
