@@ -25,6 +25,10 @@ Features
 * Hold :kbd:`Ctrl+Shift` and right-click on any command output in the scrollback
   to view it in a pager
 
+* On macOS, click a command marker to select its prompt, input and output as one
+  block. The inline toolbar offers folding, information, system sharing, session
+  bookmarks and separate copying of prompt/input, output or the whole block.
+
 * The current working directory or the command being executed are automatically
   displayed in the kitty window titlebar/tab title
 
@@ -102,6 +106,27 @@ no-sudo
     command line is also allowed. Only if commands are restricted is this
     needed.
 
+
+Command blocks on macOS
+^^^^^^^^^^^^^^^^^^^^^^
+
+Command blocks are enabled by default on macOS. Click the marker beside a shell
+prompt to select its command block and reveal its toolbar. Collapse and expand
+output without deleting it, inspect block information, share through the macOS
+share menu, bookmark blocks, or copy prompt/input, output or both. Bookmarks live
+with retained commands in the pane's current session, not in persistent shell
+history. The toolbar also provides navigation between bookmarks.
+
+Press :kbd:`Cmd+Shift+H` (:ac:`show_command_blocks`) to hide or show inline command
+controls. Commands continue running and receiving output while folded. Folding
+changes the visible terminal rows, not the underlying text. Normal terminal
+selection and clipboard shortcuts remain available.
+
+Command boundaries require shell integration prompt marks. Copied input includes
+the shell prompt, rather than guessing where an arbitrary prompt ends. Commands
+with no output are retained when followed by another prompt. Output whose prompt
+has already left the scrollback is not attributed to a later command. Alternate
+screen and mouse-tracking applications retain their normal interaction.
 
 More ways to browse command output
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
