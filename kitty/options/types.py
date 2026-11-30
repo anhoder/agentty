@@ -970,9 +970,7 @@ defaults.map = [
     # show_last_command_output
     KeyDefinition(trigger=SingleKey(mods=256, key=103), options=KeyMapOptions(when_focus_on='', new_mode='', mode='', on_unknown='beep', on_action='keep', timeout=None, allow_fallback=(KeyFallbackType.shifted, KeyFallbackType.alternate)), definition='show_last_command_output'),
     # search_scrollback
-    KeyDefinition(trigger=SingleKey(mods=256, key=47), definition='start_scrollback_search'),
-    KeyDefinition(trigger=SingleKey(mods=256, key=103), definition='search_next'),
-    KeyDefinition(trigger=SingleKey(mods=257, key=103), definition='search_previous'),
+    KeyDefinition(trigger=SingleKey(mods=256, key=47), definition='search_scrollback'),
     # new_window
     KeyDefinition(trigger=SingleKey(mods=256, key=57345), definition='new_window'),
     # new_os_window
@@ -1109,6 +1107,9 @@ if is_macos:
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57356), definition='scroll_home'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57357), definition='scroll_end'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=9, key=104), definition='show_command_blocks'))
+    defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=103), definition='search_next'))
+    defaults.map.append(KeyDefinition(trigger=SingleKey(mods=9, key=103), definition='search_previous'))
+    defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57344), definition='end_scrollback_search'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=102), options=KeyMapOptions(when_focus_on='', new_mode='', mode='', on_unknown='beep', on_action='keep', timeout=None, allow_fallback=(KeyFallbackType.shifted, KeyFallbackType.alternate)), definition='search_scrollback'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57345), definition='new_window'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=110), options=KeyMapOptions(when_focus_on='', new_mode='', mode='', on_unknown='beep', on_action='keep', timeout=None, allow_fallback=(KeyFallbackType.shifted, KeyFallbackType.alternate)), definition='new_os_window'))
