@@ -246,6 +246,11 @@ void grman_put_cell_image(
     uint32_t w,
     uint32_t h,
     CellPixelSize cell);
+typedef struct {
+    const int *rows;
+    unsigned count;
+    int first_visual_row;
+} GraphicsRowProjection;
 bool grman_update_layers(
     GraphicsManager *self,
     unsigned int scrolled_by,
@@ -256,7 +261,7 @@ bool grman_update_layers(
     float dy,
     unsigned int num_cols,
     unsigned int num_rows,
-    CellPixelSize);
+    CellPixelSize, const GraphicsRowProjection *);
 void grman_scroll_images(GraphicsManager *self, const ScrollData *, CellPixelSize fg);
 bool grman_has_any_images(GraphicsManager *self);
 void grman_resize(GraphicsManager *, index_type, index_type, index_type, index_type, index_type, index_type);

@@ -79,6 +79,13 @@ attrptr(HistoryBuf *self, index_type y) {
     seg_ptr(line_attrs, 1);
 }
 
+static index_type index_of(HistoryBuf *, index_type);
+
+LineAttrs *
+historybuf_line_attrs(HistoryBuf *self, index_type reverse_row) {
+    return reverse_row < self->count ? attrptr(self, index_of(self, reverse_row)) : NULL;
+}
+
 static size_t
 initial_pagerhist_ringbuf_sz(size_t pagerhist_sz) {
     return MIN(1024u * 1024u, pagerhist_sz);

@@ -145,6 +145,22 @@ typedef struct {
         bool dirty, drawing_overlay;
     } search;
     unsigned long long search_generation, search_history_added;
+    bool command_blocks_enabled;
+    unsigned long long command_blocks_generation;
+    struct {
+        int *rows;
+        LineBuf *blank_line;
+        size_t count, capacity;
+        unsigned long long generation;
+        unsigned history_count, lines;
+        bool may_have_folds, valid;
+    } command_projection;
+    struct {
+        unsigned long long generation;
+        unsigned history_count, cursor_y, lines;
+        int content_end, start, output, end;
+        bool valid, block_valid;
+    } command_bounds;
 
     struct {
         unsigned int scrolled_by;
@@ -247,6 +263,9 @@ typedef struct {
         ColorProfile color_profile;
         bool inverted, cell_data_updated, cursor_visible, pixel_scroll, on_main_screen;
         unsigned int scrolled_by, pixel_scroll_offset_y, history_count;
+        int *command_rows;
+        size_t command_rows_capacity;
+        bool command_projection;
         LineBuf *linebuf;
         GraphicsManager *grman;
         Selections selections, url_ranges;
@@ -388,6 +407,15 @@ void screen_history_scroll_to_absolute(Screen *self, double target_scrolled_by);
 bool screen_apply_pixel_scroll(Screen *self, double delta_pixels);
 PyObject *as_text_history_buf(HistoryBuf *self, PyObject *args, ANSIBuf *output);
 Line *screen_visual_line(Screen *self, index_type y);
+bool screen_command_block_at(Screen *, int viewport_y, int *start, int *output_start, int *end);
+bool screen_command_block_action(Screen *, int viewport_y, const char *action);
+unsigned screen_command_block_flags(Screen *, int start);
+PyObject *screen_command_block_text(Screen *, int start, int end);
+int screen_command_visual_to_row(Screen *, int viewport_y);
+int screen_command_row_to_visual(Screen *, int raw_row);
+bool screen_command_next_bookmark(Screen *, int direction);
+bool screen_command_projection_active(Screen *);
+void screen_set_command_blocks_enabled(Screen *, bool);
 void screen_mark_url(Screen *self, index_type start_x, index_type start_y, index_type end_x, index_type end_y);
 void set_active_hyperlink(Screen *, char *, char *);
 hyperlink_id_type screen_mark_hyperlink(Screen *, index_type, index_type);

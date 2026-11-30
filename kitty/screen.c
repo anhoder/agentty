@@ -60,6 +60,12 @@ search_content_changed(Screen *self) {
     // IME preedit is temporarily drawn into live cells and then restored.
     if (self->search.drawing_overlay) return;
     self->search_generation++;
+    if (self->command_projection.may_have_folds) {
+        self->command_projection.valid = false;
+        self->search.dirty = true;
+        self->selections.last_rendered_count = SIZE_MAX;
+        grman_mark_layers_dirty(self->main_grman);
+    }
     screen_clear_search(self);
 }
 
@@ -161,6 +167,9 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         self->cell_size.height = cell_height;
         self->columns = columns;
         self->lines = lines;
+#ifdef __APPLE__
+        self->command_blocks_enabled = true;
+#endif
         self->write_buf_sz = BUFSIZ;
         self->write_buf = PyMem_RawMalloc(self->write_buf_sz);
         if (self->write_buf == NULL) {
@@ -234,6 +243,7 @@ clamp_scroll_position(Screen *self) {
 static void
 do_screen_reset(Screen *self, bool is_hard_reset) {
     search_content_changed(self);
+    self->command_blocks_generation++;
     screen_pause_rendering(self, false, 0);
     self->dnd_chunking.active = false;
     self->extra_cursors.count = 0;
@@ -821,6 +831,7 @@ remove_blank_output_line_reservation_marker(Cursor *cursor, LineBuf *linebuf) {
 static bool
 screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     search_content_changed(self);
+    self->command_blocks_generation++;
     screen_pause_rendering(self, false, 0);
     lines = MAX(1u, lines);
     columns = MAX(1u, columns);
@@ -992,6 +1003,9 @@ dealloc(Screen *self) {
     free(self->selections.items);
     free(self->url_ranges.items);
     PyMem_Free(self->search.items);
+    free(self->command_projection.rows);
+    Py_CLEAR(self->command_projection.blank_line);
+    free(self->paused_rendering.command_rows);
     free(self->paused_rendering.url_ranges.items);
     free(self->paused_rendering.selections.items);
     free_hyperlink_pool(self->hyperlink_pool);
@@ -1130,8 +1144,245 @@ init_line(Screen *self, index_type y) {
     return self->linebuf->line;
 }
 
+static void range_line(Screen *, int, Line *);
+static bool range_line_is_continued(Screen *, int);
+static void dirty_scroll(Screen *);
+
+static LineAttrs *
+command_attrs(Screen *self, int row) {
+    if (row < 0) return historybuf_line_attrs(self->historybuf, -(row + 1));
+    return row < (int)self->lines ? self->main_linebuf->line_attrs + row : NULL;
+}
+
+static int
+command_content_end(Screen *self) {
+    if (self->command_bounds.valid && self->command_bounds.generation == self->search_generation &&
+        self->command_bounds.history_count == self->historybuf->count && self->command_bounds.cursor_y == self->cursor->y &&
+        self->command_bounds.lines == self->lines) return self->command_bounds.content_end;
+    self->command_bounds.valid = true;
+    self->command_bounds.block_valid = false;
+    self->command_bounds.generation = self->search_generation;
+    self->command_bounds.history_count = self->historybuf->count;
+    self->command_bounds.cursor_y = self->cursor->y;
+    self->command_bounds.lines = self->lines;
+    int end = MIN((int)self->lines, (int)self->cursor->y + 1);
+    Line line = {.text_cache = self->text_cache};
+    for (int y = self->lines - 1; y >= end; y--) {
+        range_line(self, y, &line);
+        if (line.attrs.prompt_kind || !line_is_empty(&line)) { end = y + 1; break; }
+    }
+    self->command_bounds.content_end = end;
+    return end;
+}
+
+static bool
+command_block_for_row(Screen *self, int row, int *start, int *output, int *end) {
+    if (!self->command_blocks_enabled || self->linebuf != self->main_linebuf || self->modes.mouse_tracking_mode != NO_TRACKING) return false;
+    const int first = -(int)self->historybuf->count, limit = command_content_end(self);
+    if (row < first || row >= limit) return false;
+    if (self->command_bounds.block_valid && row >= self->command_bounds.start && row < self->command_bounds.end) {
+        *start = self->command_bounds.start;
+        *output = self->command_bounds.output;
+        *end = self->command_bounds.end;
+        return true;
+    }
+    int s = row;
+    while (s >= first && command_attrs(self, s)->prompt_kind != PROMPT_START) s--;
+    if (s < first) return false;
+    int e = s + 1, o = -1;
+    for (; e < limit && command_attrs(self, e)->prompt_kind != PROMPT_START; e++) {
+        if (o < 0 && command_attrs(self, e)->prompt_kind == OUTPUT_START) o = e;
+    }
+    // Without a following prompt or an output marker this is the editable prompt.
+    if (e == limit && o < 0) return false;
+    *start = s;
+    *output = o < 0 ? e : o;
+    *end = e;
+    self->command_bounds.start = *start;
+    self->command_bounds.output = *output;
+    self->command_bounds.end = *end;
+    self->command_bounds.block_valid = true;
+    return true;
+}
+
+bool
+screen_command_projection_active(Screen *self) {
+    if (!self->command_blocks_enabled || !self->command_projection.may_have_folds ||
+        self->linebuf != self->main_linebuf || self->modes.mouse_tracking_mode != NO_TRACKING) return false;
+    if (self->command_projection.valid && self->command_projection.generation == self->search_generation &&
+        self->command_projection.history_count == self->historybuf->count && self->command_projection.lines == self->lines) return true;
+    const int first = -(int)self->historybuf->count, limit = self->lines;
+    bool found_fold = false;
+    size_t count = 0;
+    const size_t needed = self->historybuf->count + self->lines;
+    ensure_space_for(&self->command_projection, rows, int, needed, capacity, 256, false);
+    for (int y = first; y < limit;) {
+        LineAttrs *attrs = command_attrs(self, y);
+        int s, o, e;
+        if (attrs->prompt_kind == PROMPT_START && attrs->command_folded && command_block_for_row(self, y, &s, &o, &e)) {
+            found_fold = true;
+            while (y < o) self->command_projection.rows[count++] = y++;
+            y = e;
+        } else self->command_projection.rows[count++] = y++;
+    }
+    self->command_projection.count = count;
+    self->command_projection.generation = self->search_generation;
+    self->command_projection.history_count = self->historybuf->count;
+    self->command_projection.lines = self->lines;
+    self->command_projection.valid = true;
+    self->command_projection.may_have_folds = found_fold;
+    return found_fold;
+}
+
+static size_t
+command_row_index(Screen *self, int row) {
+    size_t lo = 0, hi = self->command_projection.count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (self->command_projection.rows[mid] < row) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static size_t
+command_viewport_top(Screen *self) {
+    const size_t count = self->command_projection.count;
+    const size_t last = count > self->lines ? count - self->lines : 0;
+    return self->scrolled_by ? MIN(last, command_row_index(self, -(int)self->scrolled_by)) : last;
+}
+
+int
+screen_command_visual_to_row(Screen *self, int y) {
+    if (!screen_command_projection_active(self)) return y - (int)self->scrolled_by;
+    const long long index = (long long)command_viewport_top(self) + y;
+    return index >= 0 && (size_t)index < self->command_projection.count ? self->command_projection.rows[index] : (int)self->lines;
+}
+
+int
+screen_command_row_to_visual(Screen *self, int row) {
+    if (!screen_command_projection_active(self)) return row + (int)self->scrolled_by;
+    const size_t index = command_row_index(self, row);
+    if (index >= self->command_projection.count || self->command_projection.rows[index] != row) return -1;
+    return (int)index - (int)command_viewport_top(self);
+}
+
+bool
+screen_command_block_at(Screen *self, int y, int *start, int *output, int *end) {
+    if (y < 0 || y >= (int)self->lines || self->paused_rendering.expires_at) return false;
+    return command_block_for_row(self, screen_command_visual_to_row(self, y), start, output, end);
+}
+
+unsigned
+screen_command_block_flags(Screen *self, int start) {
+    LineAttrs *attrs = command_attrs(self, start);
+    return attrs && attrs->prompt_kind == PROMPT_START ? attrs->command_folded | (attrs->command_bookmarked << 1) : 0;
+}
+
+PyObject *
+screen_command_block_text(Screen *self, int start, int end) {
+    if (self->linebuf != self->main_linebuf || start < -(int)self->historybuf->count || end > (int)self->lines || end < start) {
+        PyErr_SetString(PyExc_IndexError, "Command text range out of bounds");
+        return NULL;
+    }
+    RAII_ANSIBuf(buf);
+    Line line = {.text_cache = self->text_cache};
+    const int content_end = command_content_end(self);
+    for (int y = start; y < end; y++) {
+        range_line(self, y, &line);
+        const bool wrapped = line.cpu_cells[line.xnum - 1].next_char_was_wrapped;
+        if (!unicode_in_range(&line, 0, wrapped ? line.xnum : xlimit_for_line(&line), true, false, false, true, &buf)) return PyErr_NoMemory();
+        // A row boundary belongs to its preceding segment, including input/output boundaries.
+        if (!wrapped && y + 1 < content_end) {
+            ensure_space_for(&buf, buf, Py_UCS4, buf.len + 1, capacity, 2048, false);
+            buf.buf[buf.len++] = '\n';
+        }
+    }
+    return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, buf.buf, buf.len);
+}
+
+static void command_projection_changed(Screen *);
+
+void
+screen_set_command_blocks_enabled(Screen *self, bool enabled) {
+    if (self->command_blocks_enabled == enabled) return;
+    self->command_blocks_enabled = enabled;
+    command_projection_changed(self);
+}
+
+static void
+command_projection_changed(Screen *self) {
+    self->command_projection.valid = false;
+    self->is_dirty = true;
+    self->search.dirty = true;
+    self->selections.last_rendered_count = SIZE_MAX;
+    self->extra_cursors.dirty = true;
+    grman_mark_layers_dirty(self->main_grman);
+    dirty_scroll(self);
+}
+
+bool
+screen_command_block_action(Screen *self, int y, const char *action) {
+    int start, output, end;
+    if (!screen_command_block_at(self, y, &start, &output, &end)) return false;
+    LineAttrs *attrs = command_attrs(self, start);
+    if (strcmp(action, "select") == 0) {
+        screen_start_selection(self, 0, y, true, false, EXTEND_CELL);
+        Selection *s = self->selections.items;
+        s->start.y = MAX(start, 0); s->start_scrolled_by = start < 0 ? -start : 0;
+        s->end.y = MAX(end - 1, 0); s->end_scrolled_by = end <= 0 ? 1 - end : 0;
+        s->start.x = 0; s->start.in_left_half_of_cell = true;
+        s->end.x = self->columns - 1; s->end.in_left_half_of_cell = false;
+        self->selections.in_progress = false;
+        call_boss(set_primary_selection, NULL);
+        return true;
+    }
+    if (strcmp(action, "fold") == 0) {
+        attrs->command_folded = !attrs->command_folded;
+        if (attrs->command_folded) self->command_projection.may_have_folds = true;
+    } else if (strcmp(action, "expand") == 0) attrs->command_folded = false;
+    else if (strcmp(action, "bookmark") == 0) attrs->command_bookmarked = !attrs->command_bookmarked;
+    else return false;
+    command_projection_changed(self);
+    return true;
+}
+
+bool
+screen_command_next_bookmark(Screen *self, int direction) {
+    if (!direction || !self->command_blocks_enabled || self->linebuf != self->main_linebuf) return false;
+    const int first = -(int)self->historybuf->count;
+    const int step = direction < 0 ? -1 : 1;
+    for (int row = screen_command_visual_to_row(self, 0) + step; row >= first && row < command_content_end(self); row += step) {
+        if (screen_command_block_flags(self, row) & 2) {
+            self->scrolled_by = row < 0 ? -row : 0;
+            self->pixel_scroll_offset_y = 0;
+            dirty_scroll(self);
+            return true;
+        }
+    }
+    return false;
+}
+
+static Line *
+command_blank_line(Screen *self) {
+    LineBuf **blank = &self->command_projection.blank_line;
+    if (*blank && (*blank)->xnum != self->columns) Py_CLEAR(*blank);
+    if (!*blank) {
+        *blank = alloc_linebuf(1, self->columns, self->text_cache);
+        if (!*blank) fatal("Failed to allocate folded viewport blank row");
+    }
+    linebuf_init_line(*blank, 0);
+    return (*blank)->line;
+}
+
 static void
 visual_line(Screen *self, int y_, Line *line) {
+    if (screen_command_projection_active(self)) {
+        const int row = screen_command_visual_to_row(self, y_);
+        if (row >= (int)self->lines || row < -(int)self->historybuf->count) { *line = *command_blank_line(self); return; }
+        range_line(self, row, line);
+        return;
+    }
     index_type y = MAX(0, y_);
     if (self->scrolled_by) {
         if (y < self->scrolled_by) {
@@ -1145,6 +1396,10 @@ visual_line(Screen *self, int y_, Line *line) {
 
 static Line *
 visual_line_(Screen *self, int y_) {
+    if (screen_command_projection_active(self)) {
+        const int row = screen_command_visual_to_row(self, y_);
+        return row >= (int)self->lines || row < -(int)self->historybuf->count ? command_blank_line(self) : range_line_(self, row);
+    }
     index_type y = MAX(0, y_);
     if (self->scrolled_by) {
         if (y < self->scrolled_by) {
@@ -1158,6 +1413,10 @@ visual_line_(Screen *self, int y_) {
 
 static bool
 visual_line_is_continued(Screen *self, int y_) {
+    if (screen_command_projection_active(self)) {
+        const int row = screen_command_visual_to_row(self, y_);
+        return row == screen_command_visual_to_row(self, y_ - 1) + 1 && range_line_is_continued(self, row);
+    }
     index_type y = MAX(0, y_);
     if (self->scrolled_by) {
         if (y < self->scrolled_by) return historybuf_is_line_continued(self->historybuf, self->scrolled_by - 1 - y);
@@ -1178,6 +1437,7 @@ range_line_(Screen *self, int y) {
 
 static void
 range_line(Screen *self, int y, Line *line) {
+    line->xnum = self->columns;
     if (y < 0) historybuf_init_line(self->historybuf, -(y + 1), line);
     else init_line_(self, y, line);
 }
@@ -1333,6 +1593,14 @@ set_search_matches(Screen *self, PyObject *args, PyObject *kwds) {
             PyLong_AsLong(PyTuple_GET_ITEM(item, 0)), PyLong_AsLong(PyTuple_GET_ITEM(item, 1)),
             PyLong_AsLong(PyTuple_GET_ITEM(item, 2)), PyLong_AsLong(PyTuple_GET_ITEM(item, 3))
         };
+    }
+    if (current >= 0 && self->command_projection.may_have_folds) {
+        const int row = self->search.items[current].start_y;
+        int start, output, end;
+        if (command_block_for_row(self, row, &start, &output, &end) && row >= output && command_attrs(self, start)->command_folded) {
+            command_attrs(self, start)->command_folded = false;
+            command_projection_changed(self);
+        }
     }
     self->search.count = count;
     self->search.current = current;
@@ -2455,6 +2723,8 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
             if (private) mode >>= 5;
             log_error("%s %s %u %s", ERROR_PREFIX, "Unsupported screen mode: ", mode, private ? "(private)" : "");
     }
+    if (self->command_projection.may_have_folds &&
+        (mode == MOUSE_BUTTON_TRACKING || mode == MOUSE_MOTION_TRACKING || mode == MOUSE_MOVE_TRACKING)) command_projection_changed(self);
 #undef SIMPLE_MODE
 #undef MOUSE_MODE
 }
@@ -3311,6 +3581,7 @@ dirty_scroll(Screen *self) {
 static void
 screen_clear_scrollback(Screen *self) {
     search_content_changed(self);
+    self->command_blocks_generation++;
     historybuf_clear(self->historybuf);
     reset_pixel_scroll(self, 0);
     if (self->scrolled_by != 0) {
@@ -4063,6 +4334,8 @@ mark_command_finished(Screen *self) {
 
 void
 shell_prompt_marking(Screen *self, char *buf) {
+    self->command_projection.valid = false;
+    self->search_generation++;
     if (self->cursor->y < self->lines) {
         char ch = buf[0];
         switch (ch) {
@@ -4072,6 +4345,10 @@ shell_prompt_marking(Screen *self, char *buf) {
                 self->prompt_settings.redraws_prompts_at_all = 1;
                 parse_prompt_mark(self, buf + 1, &pk);
                 self->linebuf->line_attrs[self->cursor->y].prompt_kind = pk;
+                if (pk == PROMPT_START) {
+                    self->linebuf->line_attrs[self->cursor->y].command_folded = false;
+                    self->linebuf->line_attrs[self->cursor->y].command_bookmarked = false;
+                }
                 if (pk == PROMPT_START) {
                     mark_command_finished(self);
                     CALLBACK("cmd_output_marking", "O", Py_False);
@@ -4123,9 +4400,10 @@ screen_history_scroll_to_prompt(Screen *self, int num_of_prompts_to_jump, int sc
 #undef ensure_y_ok
         const int viewport_top = MAX(oldest_y, MIN(0, y - scroll_offset));
         self->scrolled_by = -viewport_top;
-        const int prompt_y = y - viewport_top;
-        // The context above the prompt can include another command's output.
-        screen_set_last_visited_prompt(self, prompt_y >= 0 && prompt_y < (int)self->lines ? prompt_y : 0);
+        const int prompt_y = screen_command_row_to_visual(self, y);
+        self->last_visited_prompt.row = y;
+        self->last_visited_prompt.preferred_y = MAX(0, MIN((int)self->lines - 1, prompt_y));
+        self->last_visited_prompt.is_set = true;
     }
     if (old != self->scrolled_by) {
         reset_pixel_scroll(self, 0);
@@ -4339,6 +4617,13 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
             return false;
         }
     }
+    self->paused_rendering.command_projection = screen_command_projection_active(self);
+    if (self->paused_rendering.command_projection) {
+        ensure_space_for(&self->paused_rendering, command_rows, int, num_rows, command_rows_capacity, 64, false);
+        for (index_type y = 0; y < num_rows; y++) self->paused_rendering.command_rows[y] = screen_command_visual_to_row(self, (int)y - (int)row_offset);
+        const int cy = screen_command_row_to_visual(self, self->cursor->y);
+        self->paused_rendering.cursor_visible &= cy >= 0 && cy < (int)self->lines;
+    }
     Line line = {.text_cache = self->text_cache};
     for (index_type y = 0; y < num_rows; y++) {
         index_type lnum;
@@ -4442,6 +4727,14 @@ update_line_data_blank(unsigned xnum, unsigned int dest_y, uint8_t *data) {
 
 static Line *
 render_line_for_virtual_y(Screen *self, int y, Line *line, index_type *lnum, bool *is_history) {
+    if (screen_command_projection_active(self)) {
+        const int row = screen_command_visual_to_row(self, y);
+        if (row < -(int)self->historybuf->count || row >= (int)self->lines) return NULL;
+        range_line(self, row, line);
+        *is_history = row < 0;
+        *lnum = row < 0 ? -(row + 1) : row;
+        return line;
+    }
     if (y < (int)self->scrolled_by) {
         int idx = (int)self->scrolled_by - 1 - y;
         if (idx >= 0 && (unsigned)idx < self->historybuf->count) {
@@ -4586,7 +4879,7 @@ screen_update_only_line_graphics_data(Screen *self) {
         bool is_history = false;
         Line *linep = render_line_for_virtual_y(self, virtual_y, &line, &lnum, &is_history);
         if (linep) {
-            screen_render_line_graphics(self, linep, virtual_y - (int)self->scrolled_by);
+            screen_render_line_graphics(self, linep, screen_command_visual_to_row(self, virtual_y));
             if (linep->attrs.has_dirty_text) {
                 if (is_history) historybuf_mark_line_clean(self->historybuf, lnum);
                 else linebuf_mark_line_clean(self->linebuf, lnum);
@@ -4639,7 +4932,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         if (is_history) {
             // we render line graphics even if the line is not dirty as graphics commands received after
             // the unicode placeholder was first scanned can alter it.
-            screen_render_line_graphics(self, linep, virtual_y - (int)self->scrolled_by);
+            screen_render_line_graphics(self, linep, screen_command_visual_to_row(self, virtual_y));
             if (force_history_render || linep->attrs.has_dirty_text) {
                 render_line(fonts_data, linep, lnum, self->cursor, self->disable_ligatures, self->lc);
                 if (screen_has_marker(self)) mark_text_in_line(self->marker, linep, &self->as_ansi_buf);
@@ -4648,7 +4941,7 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         } else {
             if (linep->attrs.has_dirty_text || (cursor_has_moved && (self->cursor->y == lnum || self->last_rendered.cursor.y == lnum))) {
                 render_line(fonts_data, linep, lnum, self->cursor, self->disable_ligatures, self->lc);
-                screen_render_line_graphics(self, linep, virtual_y - (int)self->scrolled_by);
+                screen_render_line_graphics(self, linep, screen_command_visual_to_row(self, virtual_y));
                 if (linep->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(self->marker, linep, &self->as_ansi_buf);
                 if (is_overlay_active && lnum == self->overlay_line.ynum) render_overlay_line(self, linep, fonts_data);
                 linebuf_mark_line_clean(self->linebuf, lnum);
@@ -4656,7 +4949,8 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         }
         update_line_data(linep, render_row, address);
     }
-    if (is_overlay_active && self->overlay_line.ynum + self->scrolled_by < self->lines) {
+    const int overlay_y = screen_command_row_to_visual(self, self->overlay_line.ynum);
+    if (is_overlay_active && overlay_y >= 0 && overlay_y < (int)self->lines) {
         if (self->overlay_line.is_dirty) {
             linebuf_init_line(self->linebuf, self->overlay_line.ynum);
             render_overlay_line(self, self->linebuf->line, fonts_data);
@@ -4843,11 +5137,16 @@ static void
 apply_selection(Screen *self, uint8_t *data, Selection *s, uint8_t set_mask, int extra_leading_rows, int scrolled_by) {
     render_iteration_data(self, s, &s->last_rendered);
     Line *line;
-    const int y_min = MAX(-extra_leading_rows - scrolled_by, s->last_rendered.y), y_limit = MIN(s->last_rendered.y_limit, (int)self->lines - scrolled_by);
-    for (int y = y_min; y < y_limit; y++) {
+    const bool paused_projection = self->paused_rendering.expires_at && self->paused_rendering.command_projection;
+    const bool projected = paused_projection || (!self->paused_rendering.expires_at && screen_command_projection_active(self));
+    const int y_min = projected ? -extra_leading_rows : MAX(-extra_leading_rows - scrolled_by, s->last_rendered.y);
+    const int y_limit = projected ? (int)self->lines : MIN(s->last_rendered.y_limit, (int)self->lines - scrolled_by);
+    for (int vy = y_min; vy < y_limit; vy++) {
+        const int y = paused_projection ? self->paused_rendering.command_rows[vy + extra_leading_rows] : projected ? screen_command_visual_to_row(self, vy) : vy;
+        if (y < s->last_rendered.y || y >= s->last_rendered.y_limit) continue;
         if (self->paused_rendering.expires_at) {
             // paused_rendering.linebuf stores only the rendered rows captured at pause time
-            const int paused_y = y + scrolled_by + extra_leading_rows;
+            const int paused_y = paused_projection ? vy + extra_leading_rows : y + scrolled_by + extra_leading_rows;
             if (paused_y < 0 || paused_y >= (int)self->paused_rendering.linebuf->ynum) continue;
             linebuf_init_line(self->paused_rendering.linebuf, paused_y);
             line = self->paused_rendering.linebuf->line;
@@ -4855,7 +5154,7 @@ apply_selection(Screen *self, uint8_t *data, Selection *s, uint8_t set_mask, int
             line = checked_range_line(self, y);
             if (!line) continue;
         }
-        const int y_in_data = (y + extra_leading_rows + scrolled_by);
+        const int y_in_data = projected ? vy + extra_leading_rows : y + extra_leading_rows + scrolled_by;
         uint8_t *line_start = data + self->columns * y_in_data;
         XRange xr = xrange_for_iteration_with_multicells(&s->last_rendered, y, line);
         for (index_type x = xr.x; x < xr.x_limit; x++) {
@@ -4886,15 +5185,15 @@ screen_has_selection(Screen *self) {
 bool
 screen_is_cell_selected(Screen *self, index_type x, index_type y) {
     if (x >= self->columns || y >= self->lines || !self->selections.count) return false;
-    const int row = (int)y - self->scrolled_by;
+    const int row = screen_command_visual_to_row(self, y);
     const Line *queried_line = checked_range_line(self, row);
     if (!queried_line) return false;
     const CPUCell cell = queried_line->cpu_cells[x];
     // Every cell of a multi-cell character has the same selection highlight.
     const int first_row = cell.is_multicell ? row - cell.y : row;
     const int last_row = cell.is_multicell ? first_row + cell.scale : row + 1;
-    const int visible_start = -(int)self->scrolled_by - live_pixel_scroll_enabled(self);
-    const int visible_end = (int)self->lines - self->scrolled_by;
+    const int visible_start = screen_command_visual_to_row(self, -live_pixel_scroll_enabled(self));
+    const int visible_end = screen_command_visual_to_row(self, self->lines - 1) + 1;
     for (size_t i = 0; i < self->selections.count; i++) {
         IterationData idata;
         iteration_data(self->selections.items + i, &idata, self->columns, -self->historybuf->count, 0);
@@ -4911,10 +5210,10 @@ screen_is_cell_selected(Screen *self, index_type x, index_type y) {
 }
 
 static void
-apply_search_matches(Screen *self, uint8_t *data, size_t size, int offset, int scrolled_by) {
+apply_search_matches(Screen *self, uint8_t *data, size_t size, int offset, int scrolled_by UNUSED) {
     if (self->paused_rendering.expires_at) return;
     const int rows = MIN(size / self->columns, self->lines + offset);
-    const int first_visible = -offset - scrolled_by, last_visible = rows - offset - scrolled_by;
+    const int first_visible = screen_command_visual_to_row(self, -offset), last_visible = screen_command_visual_to_row(self, rows - offset - 1) + 1;
     for (size_t i = 0; i < self->search.count; i++) {
         const SearchMatch *m = self->search.items + i;
         const uint8_t mask = 32 | ((Py_ssize_t)i == self->search.current ? 64 : 0);
@@ -4939,7 +5238,14 @@ apply_search_matches(Screen *self, uint8_t *data, size_t size, int offset, int s
                 const int top = c->is_multicell ? y - c->y : y;
                 const int bottom = top + cell_scale(c);
                 for (int r = MAX(top, first_visible); r < MIN(bottom, last_visible); r++) {
-                    data[(size_t)(r + offset + scrolled_by) * self->columns + x] |= mask;
+                    const int projected_y = screen_command_row_to_visual(self, r);
+                    if (projected_y < -offset || projected_y >= rows - offset) continue;
+                    if (screen_command_projection_active(self)) {
+                        const size_t index = command_row_index(self, r);
+                        if (index >= self->command_projection.count || self->command_projection.rows[index] != r) continue;
+                    }
+                    const int visual_y = projected_y + offset;
+                    data[(size_t)visual_y * self->columns + x] |= mask;
                 }
             }
         }
@@ -4951,6 +5257,23 @@ screen_update_graphics_layers(Screen *self) {
     // While rendering is paused, the frozen image placements must be positioned using the
     // scroll position captured with the frozen text, not the live one, which new output may have changed
     GraphicsManager *grman = self->paused_rendering.expires_at ? self->paused_rendering.grman : self->grman;
+    GraphicsRowProjection projection, *projected = NULL;
+    if (!self->paused_rendering.expires_at && screen_command_projection_active(self)) {
+        const size_t top = command_viewport_top(self), offset = pixel_scroll_enabled(self) && top ? 1 : 0;
+        projection = (GraphicsRowProjection){
+            .rows = self->command_projection.rows + top - offset,
+            .count = MIN(self->command_projection.count - top + offset, self->lines + offset),
+            .first_visual_row = -(int)offset,
+        };
+        projected = &projection;
+    } else if (self->paused_rendering.expires_at && self->paused_rendering.command_projection) {
+        projection = (GraphicsRowProjection){
+            .rows = self->paused_rendering.command_rows,
+            .count = self->paused_rendering.linebuf->ynum,
+            .first_visual_row = -(int)self->paused_rendering.pixel_scroll,
+        };
+        projected = &projection;
+    }
     return grman_update_layers(
         grman,
         rendered_scrolled_by(self),
@@ -4961,7 +5284,7 @@ screen_update_graphics_layers(Screen *self) {
         2.f / self->lines,
         self->columns,
         self->lines,
-        self->cell_size);
+        self->cell_size, projected);
 }
 
 bool
@@ -5009,7 +5332,21 @@ screen_apply_selection(Screen *self, void *address_, size_t size) {
     size -= (size_t)offset * self->columns;
     ExtraCursors *ec = self->paused_rendering.expires_at ? &self->paused_rendering.extra_cursors : &self->extra_cursors;
     for (unsigned i = 0; i < ec->count; i++) {
-        if (ec->locations[i].cell < size) address[ec->locations[i].cell] |= (ec->locations[i].shape & 7) << 2;
+        size_t cell = ec->locations[i].cell;
+        if (self->paused_rendering.expires_at && self->paused_rendering.command_projection) {
+            const int raw_y = cell / self->columns;
+            int y = -1;
+            for (unsigned j = self->paused_rendering.pixel_scroll; j < self->paused_rendering.linebuf->ynum; j++) {
+                if (self->paused_rendering.command_rows[j] == raw_y) { y = j - self->paused_rendering.pixel_scroll; break; }
+            }
+            if (y < 0) continue;
+            cell = (size_t)y * self->columns + cell % self->columns;
+        } else if (!self->paused_rendering.expires_at && screen_command_projection_active(self)) {
+            const int y = screen_command_row_to_visual(self, cell / self->columns);
+            if (y < 0 || y >= (int)self->lines) continue;
+            cell = (size_t)y * self->columns + cell % self->columns;
+        }
+        if (cell < size) address[cell] |= (ec->locations[i].shape & 7) << 2;
     }
     ec->dirty = false;
 }
@@ -5769,7 +6106,7 @@ render_overlay_line(Screen *self, Line *line, FONTS_DATA_HANDLE fonts_data) {
     line_save_cells(line, 0, line->xnum, ol.gpu_cells, ol.cpu_cells);
     line_reset_cells(line, 0, line->xnum, ol.original_line.gpu_cells, ol.original_line.cpu_cells);
     ol.is_dirty = false;
-    const index_type x = screen_overlay_line_start(self), y = MIN(ol.ynum + self->scrolled_by, self->lines - 1);
+    const index_type x = screen_overlay_line_start(self), y = MIN(MAX(screen_command_row_to_visual(self, ol.ynum), 0), (int)self->lines - 1);
     // The IME is anchored at the start of the pre-edit text, see prepare_ime_position_update_event()
     if (ol.last_ime_pos.x != x || ol.last_ime_pos.y != y) {
         ol.last_ime_pos.x = x;
@@ -5782,7 +6119,9 @@ render_overlay_line(Screen *self, Line *line, FONTS_DATA_HANDLE fonts_data) {
 static void
 update_overlay_line_data(Screen *self, uint8_t *data) {
     const int render_row_offset = pixel_scroll_enabled(self);
-    const size_t base = sizeof(GPUCell) * (self->overlay_line.ynum + self->scrolled_by + render_row_offset) * self->columns;
+    const int y = screen_command_row_to_visual(self, self->overlay_line.ynum);
+    if (y < 0 || y >= (int)self->lines) return;
+    const size_t base = sizeof(GPUCell) * (y + render_row_offset) * self->columns;
     memcpy(data + base, self->overlay_line.gpu_cells, self->columns * sizeof(GPUCell));
 }
 
@@ -6066,6 +6405,7 @@ erase_last_command(Screen *self, PyObject *args UNUSED) {
     }
     if (!found) Py_RETURN_FALSE; // nothing above the current prompt to erase
     const int start = y;
+    self->command_blocks_generation++;
     // The erased region is [start, live_prompt_start). Its part in the
     // scrollback is [start, history_end) and its part on screen is
     // [screen_start, live_prompt_start). Either can be empty, the screen part
@@ -6115,6 +6455,55 @@ erase_last_command(Screen *self, PyObject *args UNUSED) {
         dirty_scroll(self);
     }
     Py_RETURN_TRUE;
+}
+
+static PyObject *
+command_block_at(Screen *self, PyObject *value) {
+    const long y = PyLong_AsLong(value);
+    if (PyErr_Occurred()) return NULL;
+    int start, output, end;
+    if (!screen_command_block_at(self, y, &start, &output, &end)) Py_RETURN_NONE;
+    return Py_BuildValue("iii", start, output, end);
+}
+
+static PyObject *
+command_block_action(Screen *self, PyObject *args) {
+    int y; const char *action;
+    if (!PyArg_ParseTuple(args, "is", &y, &action)) return NULL;
+    return PyBool_FromLong(screen_command_block_action(self, y, action));
+}
+
+static PyObject *
+command_block_text(Screen *self, PyObject *args) {
+    int start, end;
+    if (!PyArg_ParseTuple(args, "ii", &start, &end)) return NULL;
+    return screen_command_block_text(self, start, end);
+}
+
+#define COMMAND_INT_METHOD(name, func) \
+    static PyObject *name(Screen *self, PyObject *value) { \
+        const long n = PyLong_AsLong(value); \
+        if (PyErr_Occurred()) return NULL; \
+        return PyLong_FromLong(func(self, n)); \
+    }
+COMMAND_INT_METHOD(command_visual_to_row, screen_command_visual_to_row)
+COMMAND_INT_METHOD(command_row_to_visual, screen_command_row_to_visual)
+COMMAND_INT_METHOD(command_block_flags, screen_command_block_flags)
+#undef COMMAND_INT_METHOD
+
+static PyObject *
+command_next_bookmark(Screen *self, PyObject *value) {
+    const long direction = PyLong_AsLong(value);
+    if (PyErr_Occurred()) return NULL;
+    return PyBool_FromLong(screen_command_next_bookmark(self, direction));
+}
+
+static PyObject *
+set_command_blocks_enabled(Screen *self, PyObject *value) {
+    const int enabled = PyObject_IsTrue(value);
+    if (enabled < 0) return NULL;
+    screen_set_command_blocks_enabled(self, enabled);
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -6183,7 +6572,7 @@ cmd_output(Screen *self, PyObject *args) {
 bool
 screen_set_last_visited_prompt(Screen *self, index_type y) {
     if (y >= self->lines) return false;
-    self->last_visited_prompt.row = (int)y - (int)self->scrolled_by;
+    self->last_visited_prompt.row = screen_command_visual_to_row(self, y);
     self->last_visited_prompt.preferred_y = y;
     self->last_visited_prompt.is_set = true;
     return true;
@@ -6192,6 +6581,18 @@ screen_set_last_visited_prompt(Screen *self, index_type y) {
 bool
 screen_select_cmd_output(Screen *self, index_type y) {
     if (y >= self->lines) return false;
+    if (screen_command_projection_active(self)) {
+        int start, output, end;
+        if (!screen_command_block_at(self, y, &start, &output, &end) || output >= end) return false;
+        screen_start_selection(self, 0, y, true, false, EXTEND_CELL);
+        Selection *s = self->selections.items;
+        s->start.y = MAX(output, 0); s->start_scrolled_by = output < 0 ? -output : 0;
+        s->end.y = MAX(end - 1, 0); s->end_scrolled_by = end <= 0 ? 1 - end : 0;
+        s->end.x = self->columns - 1; s->end.in_left_half_of_cell = false;
+        self->selections.in_progress = false;
+        call_boss(set_primary_selection, NULL);
+        return true;
+    }
     OutputOffset oo = {.screen = self};
     if (!find_cmd_output(self, &oo, y, self->scrolled_by, 0, true)) return false;
 
@@ -6710,6 +7111,19 @@ static bool
 scroll_by_pixels(Screen *self, double delta_pixels) {
     const double cell_height = (double)self->cell_size.height;
     if (cell_height <= 0.0 || delta_pixels == 0.0 || isnan(delta_pixels)) return false;
+    if (screen_command_projection_active(self)) {
+        const double last = MAX(0, (int)self->command_projection.count - (int)self->lines);
+        double position = command_viewport_top(self) - self->pixel_scroll_offset_y / cell_height - delta_pixels / cell_height;
+        position = MAX(0., MIN(last, position));
+        const size_t top = (size_t)ceil(position);
+        const unsigned offset = (unsigned)((top - position) * cell_height);
+        const int raw = self->command_projection.rows[top];
+        const unsigned scroll = position >= last ? 0 : raw < 0 ? -raw : 0;
+        const bool changed = scroll != self->scrolled_by || offset != self->pixel_scroll_offset_y;
+        self->scrolled_by = scroll; self->pixel_scroll_offset_y = offset;
+        if (changed) dirty_scroll(self);
+        return changed;
+    }
 
     double total = self->pixel_scroll_offset_y + (double)self->scrolled_by * cell_height + delta_pixels;
     const double max_total = (double)self->historybuf->count * cell_height;
@@ -6745,6 +7159,16 @@ screen_history_scroll(Screen *self, int amt, bool upwards) {
         case SCROLL_PAGE: amt = self->lines - 1; break;
         case SCROLL_FULL: amt = self->historybuf->count; break;
         default: amt = MAX(0, amt); break;
+    }
+    if (screen_command_projection_active(self)) {
+        const long long last = MAX(0, (int)self->command_projection.count - (int)self->lines);
+        const long long top = MAX(0ll, MIN(last, (long long)command_viewport_top(self) + (upwards ? -(long long)amt : amt)));
+        const int raw = self->command_projection.rows[top];
+        const unsigned scroll = top == last ? 0 : raw < 0 ? -raw : 0;
+        const bool changed = self->scrolled_by != scroll || self->pixel_scroll_offset_y;
+        self->scrolled_by = scroll; self->pixel_scroll_offset_y = 0;
+        if (changed) dirty_scroll(self);
+        return changed;
     }
     if (!upwards) {
         amt = MIN((unsigned int)amt, self->scrolled_by);
@@ -6873,6 +7297,11 @@ screen_start_selection(Screen *self, index_type x, index_type y, bool in_left_ha
     A(input_current.x, x);
     A(input_current.y, y);
     A(input_current.in_left_half_of_cell, in_left_half_of_cell);
+    if (screen_command_projection_active(self)) {
+        const int row = screen_command_visual_to_row(self, y);
+        A(start.y, MAX(row, 0)); A(end.y, MAX(row, 0));
+        A(start_scrolled_by, row < 0 ? -row : 0); A(end_scrolled_by, row < 0 ? -row : 0);
+    }
 #undef A
 }
 
@@ -6890,6 +7319,11 @@ add_url_range(Screen *self, index_type start_x, index_type start_y, index_type e
     A(end.y, end_y);
     A(start_scrolled_by, self->scrolled_by);
     A(end_scrolled_by, self->scrolled_by);
+    if (screen_command_projection_active(self)) {
+        const int start = screen_command_visual_to_row(self, start_y), end = screen_command_visual_to_row(self, end_y);
+        A(start.y, MAX(start, 0)); A(start_scrolled_by, start < 0 ? -start : 0);
+        A(end.y, MAX(end, 0)); A(end_scrolled_by, end < 0 ? -end : 0);
+    }
     A(start.in_left_half_of_cell, true);
 #undef A
 }
@@ -7328,6 +7762,34 @@ screen_update_selection(Screen *self, index_type x, index_type y, bool in_left_h
     if (!self->selections.count) return;
     self->selections.in_progress = !upd.ended;
     Selection *s = self->selections.items;
+    if (screen_command_projection_active(self)) {
+        index_type top = y, bottom = y, first_x = x, last_x = x;
+        if (self->selections.extend_mode == EXTEND_WORD) {
+            screen_selection_range_for_word(self, x, y, &top, &bottom, &first_x, &last_x, false);
+        } else if (self->selections.extend_mode != EXTEND_CELL) {
+            top = continue_line_upwards(self, top, &(SelectionBoundary){0}, &(SelectionBoundary){0});
+            bottom = continue_line_downwards(self, bottom, &(SelectionBoundary){0}, &(SelectionBoundary){0});
+            first_x = self->selections.extend_mode == EXTEND_LINE_FROM_POINT ? x : 0;
+            last_x = self->columns - 1;
+        }
+        const int first_row = screen_command_visual_to_row(self, top), last_row = screen_command_visual_to_row(self, bottom);
+        const int initial_row = (int)s->start.y - (int)s->start_scrolled_by;
+        if (upd.set_as_nearest_extend) s->adjusting_start = abs(first_row - initial_row) < abs(first_row - ((int)s->end.y - (int)s->end_scrolled_by));
+        SelectionBoundary *boundary = s->adjusting_start ? &s->start : &s->end;
+        unsigned *offset = s->adjusting_start ? &s->start_scrolled_by : &s->end_scrolled_by;
+        const bool before = first_row < initial_row || (first_row == initial_row && first_x < s->start.x);
+        const int row = before ? first_row : last_row;
+        *boundary = (SelectionBoundary){.x = before ? first_x : last_x, .y = MAX(row, 0), .in_left_half_of_cell = self->selections.extend_mode == EXTEND_CELL ? in_left_half_of_cell : before};
+        *offset = row < 0 ? -row : 0;
+        if (upd.start_extended_selection) {
+            s->start = (SelectionBoundary){.x = first_x, .y = MAX(first_row, 0), .in_left_half_of_cell = true};
+            s->start_scrolled_by = first_row < 0 ? -first_row : 0;
+            s->end = (SelectionBoundary){.x = last_x, .y = MAX(last_row, 0), .in_left_half_of_cell = false};
+            s->end_scrolled_by = last_row < 0 ? -last_row : 0;
+        }
+        if (upd.ended) call_boss(set_primary_selection, NULL);
+        return;
+    }
     int delta = clamp_selection_input_to_multicell(self, s, x, y, in_left_half_of_cell);
     index_type orig = self->scrolled_by;
     if (delta) {
@@ -7991,6 +8453,9 @@ static PyMethodDef methods[] = {
             MND(cursor_forward, METH_VARARGS){"index", (PyCFunction)xxx_index, METH_VARARGS, ""},
     {"has_selection", (PyCFunction)has_selection, METH_VARARGS, ""},
     MND(as_text, METH_VARARGS) MND(as_text_non_visual, METH_VARARGS) MND(as_text_for_history_buf, METH_VARARGS) MND(as_text_alternate, METH_VARARGS)
+    MND(command_block_at, METH_O) MND(command_block_action, METH_VARARGS) MND(command_block_text, METH_VARARGS)
+    MND(command_visual_to_row, METH_O) MND(command_row_to_visual, METH_O) MND(command_block_flags, METH_O)
+    MND(command_next_bookmark, METH_O) MND(set_command_blocks_enabled, METH_O)
         MND(cmd_output, METH_VARARGS) MND(tab, METH_NOARGS) MND(backspace, METH_NOARGS) MND(linefeed, METH_NOARGS) MND(carriage_return, METH_NOARGS)
             MND(set_tab_stop, METH_NOARGS) MND(clear_tab_stop, METH_VARARGS) MND(reset_tab_stops, METH_NOARGS) MND(start_selection, METH_VARARGS)
                 MND(update_selection, METH_VARARGS){"clear_selection", (PyCFunction)clear_selection_, METH_NOARGS, ""},
@@ -8027,6 +8492,8 @@ static PyGetSetDef getsetters[] = {
 
 static PyMemberDef members[] = {
     {"callbacks", T_OBJECT_EX, offsetof(Screen, callbacks), 0, "callbacks"},
+    {"command_blocks_enabled", T_BOOL, offsetof(Screen, command_blocks_enabled), READONLY, "Inline command controls enabled"},
+    {"command_blocks_generation", T_ULONGLONG, offsetof(Screen, command_blocks_generation), READONLY, "Command identity reset epoch"},
     {"search_generation", T_ULONGLONG, offsetof(Screen, search_generation), READONLY, "Text/history mutation generation"},
     {"search_history_added", T_ULONGLONG, offsetof(Screen, search_history_added), READONLY, "Cumulative history row additions"},
     {"track_activity", T_BOOL, offsetof(Screen, track_activity), 0, "track_activity"},

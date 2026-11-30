@@ -153,10 +153,10 @@ prepare_ime_position_update_event(OSWindow *osw, Window *w, Screen *screen, GLFW
         // Anchor to the start of the pre-edit text rather than its end, so the
         // IME candidate window does not jump horizontally as the pre-edit grows.
         left += screen_overlay_line_start(screen) * cell_width;
-        top += MIN(screen->overlay_line.ynum + screen->scrolled_by, screen->lines - 1) * cell_height;
+        top += MIN(MAX(screen_command_row_to_visual(screen, screen->overlay_line.ynum), 0), (int)screen->lines - 1) * cell_height;
     } else {
         left += screen->cursor->x * cell_width;
-        top += screen->cursor->y * cell_height;
+        top += MIN(MAX(screen_command_row_to_visual(screen, screen->cursor->y), 0), (int)screen->lines - 1) * cell_height;
     }
     ev->cursor.left = left;
     ev->cursor.top = top;

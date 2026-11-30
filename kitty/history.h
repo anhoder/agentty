@@ -45,3 +45,4 @@ index_type historybuf_next_dest_line(HistoryBuf *self, ANSIBuf *as_ansi_buf, Lin
 bool historybuf_is_line_continued(HistoryBuf *self, index_type lnum);
 void historybuf_delete_newest_lines(HistoryBuf *self, index_type count);
 void historybuf_delete_lines(HistoryBuf *self, index_type num_newer, index_type count);
+LineAttrs *historybuf_line_attrs(HistoryBuf *, index_type reverse_row);

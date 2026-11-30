@@ -1343,12 +1343,14 @@ cell_update_uniform_block(
         bool reversed = false;
         if (cursor->x < screen->columns && cursor->y < screen->lines) {
             if (screen->paused_rendering.expires_at) {
-                linebuf_init_line(screen->paused_rendering.linebuf, cursor->y);
+                linebuf_init_line(screen->paused_rendering.linebuf, cursor->y + screen->paused_rendering.pixel_scroll);
                 line_for_cursor = screen->paused_rendering.linebuf->line;
             } else {
-                linebuf_init_line(screen->linebuf, cursor->y);
+                const int raw_y = screen_command_visual_to_row(screen, cursor->y);
+                if (raw_y >= 0 && raw_y < (int)screen->lines) linebuf_init_line(screen->linebuf, raw_y);
+                else linebuf_init_line(screen->linebuf, 0);
                 line_for_cursor = screen->linebuf->line;
-                if (screen_is_overlay_active(screen) && cursor->y == screen->overlay_line.ynum) {
+                if (screen_is_overlay_active(screen) && raw_y == (int)screen->overlay_line.ynum) {
                     // The linebuf holds the original line, the pre-edit text is
                     // drawn over it only in the overlay cells, so use those to size
                     // and color the cursor, for example when it is over a wide character.

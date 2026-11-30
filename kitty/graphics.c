@@ -1613,7 +1613,7 @@ grman_update_layers(
     float dy,
     unsigned int num_cols,
     unsigned int num_rows,
-    CellPixelSize cell) {
+    CellPixelSize cell, const GraphicsRowProjection *projection) {
     if (self->last_scrolled_by != scrolled_by || self->last_scroll_offset_lines != scroll_offset_lines) set_layers_dirty(self);
     self->last_scrolled_by = scrolled_by;
     self->last_scroll_offset_lines = scroll_offset_lines;
@@ -1676,33 +1676,50 @@ grman_update_layers(
                 r.bottom = r.top - (float)((height_px / screen_height_px) * screen_height);
             }
 
-            if (r.top <= screen_bottom || r.bottom >= screen_top) {
+            if (!projection && (r.top <= screen_bottom || r.bottom >= screen_top)) {
                 refitr = vt_next(refitr);
                 continue;
             } // not visible
 
-            if (ref->z_index < ((int32_t)INT32_MIN / 2)) self->num_of_below_refs++;
-            else if (ref->z_index < 0) self->num_of_negative_refs++;
-            else self->num_of_positive_refs++;
-            ensure_space_for(&(self->render_data), item, ImageRenderData, self->render_data.count + 1, capacity, 64, true);
-            ImageRenderData *rd = self->render_data.item + self->render_data.count;
-            zero_at_ptr(rd);
-            rd->dest_rect = r;
-            rd->src_rect = ref->src_rect;
-            self->render_data.count++;
-            rd->z_index = ref->z_index;
-            rd->image_id = img->internal_id;
-            rd->ref_id = ref->internal_id;
-            rd->texture_id = texture_id_for_img(img);
-            rd->indexed_px_sz = img->indexed_px_sz;
-            if (img->indexed_px_sz) {
-                self->num_of_indexed_refs++;
-                // The rect is in normalized device co-ordinates, so allow for rounding errors
-                const float width_px = (r.right - r.left) / screen_width * screen_width_px;
-                const float height_px = (r.top - r.bottom) / screen_height * screen_height_px;
-                rd->is_unscaled = fabsf(width_px - ref->src_width) < 0.01f && fabsf(height_px - ref->src_height) < 0.01f;
+            const unsigned slices = projection ? projection->count : 1;
+            for (unsigned slice = 0; slice < slices; slice++) {
+                ImageRect dest_rect = r, src_rect = ref->src_rect;
+                if (projection) {
+                    const float raw_top = y0 - projection->rows[slice] * dy;
+                    const float top = MIN(r.top, raw_top), bottom = MAX(r.bottom, raw_top - dy);
+                    if (bottom >= top) continue;
+                    const float height = r.top - r.bottom, src_height = src_rect.bottom - src_rect.top;
+                    src_rect.bottom = src_rect.top + (r.top - bottom) / height * src_height;
+                    src_rect.top += (r.top - top) / height * src_height;
+                    const float visual_top = screen_top - (projection->first_visual_row + (int)slice + scroll_offset_lines) * dy;
+                    dest_rect.top = visual_top + top - raw_top;
+                    dest_rect.bottom = visual_top + bottom - raw_top;
+                }
+
+                if (ref->z_index < ((int32_t)INT32_MIN / 2)) self->num_of_below_refs++;
+                else if (ref->z_index < 0) self->num_of_negative_refs++;
+                else self->num_of_positive_refs++;
+                ensure_space_for(&(self->render_data), item, ImageRenderData, self->render_data.count + 1, capacity, 64, true);
+                ImageRenderData *rd = self->render_data.item + self->render_data.count;
+                zero_at_ptr(rd);
+                rd->dest_rect = dest_rect;
+                rd->src_rect = src_rect;
+                self->render_data.count++;
+                rd->z_index = ref->z_index;
+                rd->image_id = img->internal_id;
+                rd->ref_id = ref->internal_id;
+                rd->texture_id = texture_id_for_img(img);
+                rd->indexed_px_sz = img->indexed_px_sz;
+                if (img->indexed_px_sz) {
+                    self->num_of_indexed_refs++;
+                    const float width_px = (dest_rect.right - dest_rect.left) / screen_width * screen_width_px;
+                    const float height_px = (dest_rect.top - dest_rect.bottom) / screen_height * screen_height_px;
+                    const float source_span = ref->src_rect.bottom - ref->src_rect.top;
+                    const float src_height = source_span != 0 ? ref->src_height * (src_rect.bottom - src_rect.top) / source_span : 0;
+                    rd->is_unscaled = fabsf(width_px - ref->src_width) < 0.01f && fabsf(height_px - src_height) < 0.01f;
+                }
+                img->is_drawn = true;
             }
-            img->is_drawn = true;
             refitr = vt_next(refitr);
         }
         if (ref_removed && !vt_size(&img->refs_by_internal_id)) {
@@ -3108,7 +3125,7 @@ W(update_layers) {
     float xstart, ystart, dx, dy, scroll_offset_lines = 0.0f;
     CellPixelSize cell;
     PA("IffffIIII|f", &scrolled_by, &xstart, &ystart, &dx, &dy, &sx, &sy, &cell.width, &cell.height, &scroll_offset_lines);
-    grman_update_layers(self, scrolled_by, scroll_offset_lines, xstart, ystart, dx, dy, sx, sy, cell);
+    grman_update_layers(self, scrolled_by, scroll_offset_lines, xstart, ystart, dx, dy, sx, sy, cell, NULL);
     return grman_render_data_as_python(self);
 }
 

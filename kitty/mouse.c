@@ -895,11 +895,13 @@ bool
 move_cursor_to_mouse_if_at_shell_prompt(Window *w) {
     Screen *screen = w->render_data.screen;
     int y = screen_cursor_at_a_shell_prompt(screen);
-    if (y < 0 || (unsigned)y > w->mouse_pos.cell_y) return false;
+    const int raw_y = screen_command_visual_to_row(screen, w->mouse_pos.cell_y);
+    if (y < 0 || raw_y < y || raw_y >= (int)screen->lines) return false;
 
     bool is_relative;
     if (screen_prompt_supports_click_events(screen, &is_relative)) {
         MousePosition mpos = w->mouse_pos;
+        mpos.cell_y = raw_y;
         if (is_relative) mpos.cell_y -= y;
         int sz = encode_mouse_event_impl(&mpos, SGR_PROTOCOL, 1, PRESS, 0);
         if (sz > 0) {
@@ -909,7 +911,7 @@ move_cursor_to_mouse_if_at_shell_prompt(Window *w) {
         }
         return false;
     } else {
-        return screen_fake_move_cursor_to_position(screen, w->mouse_pos.cell_x, w->mouse_pos.cell_y);
+        return screen_fake_move_cursor_to_position(screen, w->mouse_pos.cell_x, raw_y);
     }
 }
 

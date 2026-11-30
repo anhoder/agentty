@@ -843,6 +843,19 @@ collect_cursor_info(CursorRenderInfo *ans, Window *w, monotonic_t now, OSWindow 
         ans->multicursor_count = screen_multi_cursor_count(rd->screen);
         ans->is_visible = screen_is_cursor_visible(rd->screen);
     }
+    if (!rd->screen->paused_rendering.expires_at) {
+        const int visual_y = screen_command_row_to_visual(rd->screen, ans->y);
+        if (visual_y < 0 || visual_y >= (int)rd->screen->lines) { ans->is_visible = false; ans->y = rd->screen->lines; }
+        else ans->y = visual_y;
+    } else if (rd->screen->paused_rendering.command_projection) {
+        const Screen *screen = rd->screen;
+        int visual_y = -1;
+        for (unsigned i = screen->paused_rendering.pixel_scroll; i < screen->paused_rendering.linebuf->ynum; i++) {
+            if (screen->paused_rendering.command_rows[i] == (int)ans->y) { visual_y = i - screen->paused_rendering.pixel_scroll; break; }
+        }
+        if (visual_y < 0 || !screen->paused_rendering.cursor_visible) { ans->is_visible = false; ans->y = screen->lines; }
+        else ans->y = visual_y;
+    }
     if (!ans->is_visible && ans->multicursor_count == 0 && !rd->screen->sgr_blink_was_used) return cursor_needs_render(w);
     monotonic_t time_since_start_blink = now - os_window->cursor_blink_zero_time;
     const bool allow_blinking = OPT(cursor_blink_interval) > 0;
@@ -894,7 +907,10 @@ sync_ime_position_with_cursor(OSWindow *os_window, Window *w) {
         ol->last_ime_cursor.valid = false;
         return;
     }
-    const index_type x = screen->cursor->x, y = screen->cursor->y;
+    const index_type x = screen->cursor->x;
+    const int visual_y = screen_command_row_to_visual(screen, screen->cursor->y);
+    if (visual_y < 0 || visual_y >= (int)screen->lines) return;
+    const index_type y = visual_y;
     if (ol->last_ime_cursor.valid && ol->last_ime_cursor.x == x && ol->last_ime_cursor.y == y) return;
     ol->last_ime_cursor.x = x;
     ol->last_ime_cursor.y = y;
