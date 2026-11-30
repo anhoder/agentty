@@ -28,7 +28,7 @@ class AgentPromptRC(unittest.TestCase):
                 active=False,
                 deadline=deadline,
                 activity_deadline=activity,
-                until=['idle', 'done', 'blocked'],
+                until=['idle', 'done', 'blocked', 'error'],
             ),
             None,
         )
@@ -50,6 +50,17 @@ class AgentPromptRC(unittest.TestCase):
         self.assertEqual(result['reason'], 'settled')
         self.assertEqual(result['working_seq'], 1)
         self.assertEqual(result['completion_seq'], 2)
+
+    def test_failed_turn_settles_with_error_state(self):
+        for event in (
+            dict(seq=2, type='state', data={'state': 'error'}),
+            dict(seq=2, type='provider_event', data={'event': {'kind': 'session.error', 'session_id': 's'}}),
+        ):
+            with self.subTest(event=event):
+                result = self.run_wait([dict(seq=1, type='state', data={'state': 'working'}), event])[0]
+                self.assertEqual(result['state'], 'error')
+                self.assertEqual(result['reason'], 'settled')
+                self.assertEqual(result['completion_seq'], 2)
 
     def test_deadlines_and_close(self):
         self.assertEqual(self.run_wait(now=6)[0]['reason'], 'stalled')

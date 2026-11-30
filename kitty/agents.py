@@ -19,6 +19,7 @@ class AgentState(str, Enum):
     working = 'working'
     blocked = 'blocked'
     done = 'done'
+    error = 'error'
     unknown = 'unknown'
 
 
@@ -173,9 +174,9 @@ def arbitrate(
 ) -> tuple[AgentState, bool]:
     """Return the state plus whether a visible idle marker backs it.
 
-    A lifecycle report is scoped to the window's current root session. Without
-    that identity, only OpenCode's app-tagged native root summary is usable;
-    other reports cannot be attributed safely and screen rules are the fallback.
+    Lifecycle reports are scoped to the current root session. OMP's native
+    app-tagged root describes this terminal even when identity is a session path.
+    OpenCode's app-tagged root is usable only without a session identity.
     """
     if agent is None:
         return AgentState.unknown, False
@@ -199,18 +200,24 @@ def _is_session_record(record_id: Any, session_id: str) -> bool:
     return record_id == session_id or (isinstance(record_id, str) and record_id.startswith(session_id + '/'))
 
 
-def _reported_state(program_status: Sequence[Mapping[str, Any]], session_id: str = '', agent: str | None = None) -> AgentState | None:
+def _scoped_status_records(
+    program_status: Sequence[Mapping[str, Any]], session_id: str, agent: str | None,
+) -> tuple[Mapping[str, Any], ...]:
+    if agent == 'omp' or (agent == 'opencode' and not session_id):
+        return tuple(record for record in program_status if record.get('id', '') == '' and record.get('app') == agent)
     if session_id:
-        program_status = tuple(record for record in program_status if _is_session_record(record.get('id', ''), session_id))
-    elif agent == 'opencode':
-        # OpenCode v2 emits a native window summary without a session identity.
-        # Only that app-tagged root is attributable; named records can belong
-        # to other sessions in its shared tab strip.
-        program_status = tuple(record for record in program_status if record.get('id', '') == '' and record.get('app') == 'opencode')
+        return tuple(record for record in program_status if _is_session_record(record.get('id', ''), session_id))
+    return tuple(program_status)
+
+
+def _reported_state(program_status: Sequence[Mapping[str, Any]], session_id: str = '', agent: str | None = None) -> AgentState | None:
+    program_status = _scoped_status_records(program_status, session_id, agent)
     states = {str(record.get('state', '')) for record in program_status}
     if 'blocked' in states:
         return AgentState.blocked
-    if 'error' in states or 'done' in states:
+    if 'error' in states:
+        return AgentState.error
+    if 'done' in states:
         return AgentState.done
     if 'working' in states:
         return AgentState.working
@@ -219,13 +226,11 @@ def _reported_state(program_status: Sequence[Mapping[str, Any]], session_id: str
     return None
 
 
-def status_scope(program_status: Sequence[Mapping[str, Any]], session_id: str = '') -> dict[str, Any]:
-    records = tuple(program_status)
-    if not session_id:
-        return {'root_session': '', 'matched_ids': [], 'ignored_ids': [str(r.get('id', '')) for r in records if r.get('id', '')]}
-    matched = [str(r.get('id', '')) for r in records if _is_session_record(r.get('id', ''), session_id)]
-    ignored = [str(r.get('id', '')) for r in records if r.get('id', '') and not _is_session_record(r.get('id', ''), session_id)]
-    return {'root_session': session_id, 'matched_ids': matched, 'ignored_ids': ignored}
+def status_scope(program_status: Sequence[Mapping[str, Any]], session_id: str = '', agent: str | None = None) -> dict[str, Any]:
+    matched = _scoped_status_records(program_status, session_id, agent) if session_id or agent in ('omp', 'opencode') else ()
+    matched_ids = [str(r.get('id', '')) for r in matched]
+    ignored = [str(r.get('id', '')) for r in program_status if str(r.get('id', '')) not in matched_ids]
+    return {'root_session': session_id, 'matched_ids': matched_ids, 'ignored_ids': ignored}
 
 
 def session_ref_of_window(window: Any, agent: Any) -> str:
@@ -471,6 +476,8 @@ class AgentTracker:
         else:
             self.pending_idle_since.pop(window.id, None)
             self.unseen_done.discard(window.id)
+        if current is not None and current.state is AgentState.done and not window.is_focused and (previous is None or previous.state is not AgentState.done):
+            self.unseen_done.add(window.id)
         self.snapshots[window.id] = current
         return previous != current
 
@@ -507,6 +514,11 @@ class AgentTracker:
             self.unseen_done.discard(current.window_id)
             return current
         if previous.state is AgentState.working and current.state is AgentState.idle:
+            # OMP reports idle for a user interrupt or pending retry, never a
+            # completed turn. Infer completion only for its screen-only fallback.
+            if current.agent == 'omp' and _reported_state(window.program_status.as_list(), current.session_id, current.agent) is AgentState.idle:
+                self.unseen_done.discard(current.window_id)
+                return current
             self.unseen_done.add(current.window_id)
         if current.window_id in self.unseen_done and current.state is AgentState.idle:
             return replace(current, state=AgentState.done)
@@ -556,6 +568,7 @@ def state_icon(state: AgentState) -> str:
         AgentState.blocked: '●',
         AgentState.working: '⟳',
         AgentState.done: '✓',
+        AgentState.error: '✗',
         AgentState.idle: '·',
         AgentState.unknown: '?',
     }[state]
@@ -581,6 +594,7 @@ def state_code(state: AgentState) -> int:
         AgentState.working: 2,
         AgentState.blocked: 3,
         AgentState.done: 4,
+        AgentState.error: 5,
     }[state]
 
 

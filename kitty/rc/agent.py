@@ -5,9 +5,11 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from kitty.agent_manifest import authority_for, detect
+from kitty.agent_manifest import StateAuthority, authority_for, detect
 from kitty.agent_service import service_for
-from kitty.agents import AgentSnapshot, agent_event_cursor, agent_identity, detect_agent, session_id_of_window, snapshot_for_window, status_scope
+from kitty.agents import (
+    AgentSnapshot, _reported_state, agent_event_cursor, agent_identity, detect_agent, session_id_of_window, snapshot_for_window, status_scope,
+)
 
 from .base import (
     MATCH_WINDOW_OPTION,
@@ -37,6 +39,100 @@ def agent_record(snapshot: AgentSnapshot, window: Window) -> dict[str, Any]:
     }
 
 
+def _matching_cache(boss: Boss, window: Window, snapshot: AgentSnapshot) -> bool:
+    tracker = boss.agent_tracker
+    cached = tracker.snapshot_for(window.id)
+    return (
+        cached is not None
+        and cached.agent == snapshot.agent
+        and cached.session_id == snapshot.session_id
+        and tracker.identities.get(window.id, agent_identity(window)) == agent_identity(window)
+    )
+
+
+def _query_snapshot(boss: Boss, window: Window) -> AgentSnapshot | None:
+    tracker = boss.agent_tracker
+    live_agent = detect_agent(window.child.foreground_processes)
+    if live_agent is None:
+        return None
+    session_id = session_id_of_window(window, live_agent)
+    cached = tracker.snapshot_for(window.id)
+    identity_matches = tracker.identities.get(window.id, agent_identity(window)) == agent_identity(window)
+    if cached is not None and cached.agent == live_agent and cached.session_id == session_id and identity_matches:
+        # Preserve presentation holds, but never stale window/session metadata.
+        current, _ = snapshot_for_window(window, previous=cached.state)
+        return replace(current, state=cached.state, generation=cached.generation) if current is not None else None
+    # Read-only queries do not publish snapshots or consume presentation flags.
+    current = tracker.live_snapshot(window)[0]
+    generation = tracker.generations.get(window.id, 0) + (0 if window.id in tracker.identities and identity_matches else 1)
+    return replace(current, generation=generation) if current is not None else None
+
+
+def explain_agent(boss: Boss, window: Window, current: AgentSnapshot | None = None) -> dict[str, Any] | None:
+    """Explain existing arbitration and presentation without publishing tracker state."""
+    current = current if current is not None else _query_snapshot(boss, window)
+    if current is None:
+        return None
+    tracker = boss.agent_tracker
+    matching_cache = _matching_cache(boss, window, current)
+    cached = tracker.snapshot_for(window.id)
+    screen = window.agent_detection_snapshot()
+    match = detect(current.agent, screen)
+    candidate, visible_idle = snapshot_for_window(window, screen, current.state)
+    statuses = window.program_status.as_list()
+    scope = status_scope(statuses, current.session_id, current.agent)
+    reported = _reported_state(statuses, current.session_id, current.agent)
+    authority = authority_for(current.agent)
+    if reported is not None and authority is StateAuthority.full_lifecycle:
+        source = 'program_status'
+    elif match.manifest is None or not match.manifest.rules:
+        source = 'program_status' if reported is not None else 'no_evidence'
+    elif match.skipped:
+        source = 'previous_state'
+    elif match.rule is not None:
+        source = 'agent_detection_snapshot'
+    else:
+        source = 'program_status' if reported is not None else 'screen_default'
+    scoped_error = source == 'program_status' and candidate is not None and candidate.state.value == 'error'
+    unread = matching_cache and window.id in tracker.unseen_done
+    record = agent_record(current, window)
+    record['cursor'] = agent_event_cursor(boss)
+    return {
+        'record': record,
+        'state_source': 'tracker_cache' if matching_cache else 'live_observation',
+        'tracker_state': cached.state.value if matching_cache else None,
+        'arbitrated_state': candidate.state.value if candidate is not None else None,
+        'execution': {'state': candidate.state.value if candidate is not None else None, 'source': source},
+        'presentation': {
+            'state': current.state.value,
+            'source': 'tracker_cache' if matching_cache else 'live_observation',
+            'unread_completion': unread,
+            'unread_source': 'tracker.unseen_done' if unread else None,
+        },
+        'task_outcome': {
+            'value': 'unknown',
+            'source': 'program_status.error' if scoped_error else 'not_established',
+            'explanation': (
+                'An authoritative scoped error report indicates a failed turn, not successful completion.' if scoped_error else
+                'Done means a turn ended or was reported done; idle and done do not establish task success.'
+            ),
+        },
+        'authority': authority.value,
+        'status_scope': scope,
+        'visible_idle': visible_idle,
+        'screen': {
+            'source': 'agent_detection_snapshot',
+            'state': match.state.value,
+            'manifest': match.manifest.id if match.manifest is not None else None,
+            'rule': match.rule.id if match.rule is not None else None,
+            'region': match.rule.region if match.rule is not None else None,
+            'priority': match.rule.priority if match.rule is not None else None,
+            'evidence': match.evidence,
+            'skipped': match.skipped,
+        },
+    }
+
+
 class Agent(RemoteCommand):
     protocol_spec = __doc__ = """
     action+/choices.list.get.explain.read.inspect: Read-only operation to perform
@@ -57,9 +153,10 @@ no previous state. Cached None never hides a newly started agent. Same-type proc
 restarts cannot be distinguished by this window-level identity check.
 Queries never refresh the global tracker or change its dirty/debounce state.
 Explain labels the record state source (tracker_cache or live_observation), and
-separates live screen evidence/arbitration from the matching cached tracker state
-(null when there is no matching cache). Cached state can lag live evidence, even
-when the sidebar is disabled; use explain to observe this distinction.
+separates live arbitration from presentation holds and identity-scoped unread
+completion. Done means a turn ended, not task success; task outcome remains unknown,
+including after a failed turn reported as error. Cached state can lag live evidence;
+use explain to observe this distinction.
 Read defaults to the live detection screen; the visual screen can show scrollback
 when scrolled. For bounded terminal history use agent-read. Neither command reads
 agent session files or promises a complete conversation transcript."""
@@ -105,34 +202,13 @@ position; visible is the current visual screen. Neither includes full scrollback
         if action != 'list' and len(windows) != 1:
             raise RemoteControlErrorWithoutTraceback('agent action requires exactly one window; use --match id:NUMBER')
 
-        tracker = boss.agent_tracker
-
-        def snapshot(w: Window) -> AgentSnapshot | None:
-            live_agent = detect_agent(w.child.foreground_processes)
-            if live_agent is None:
-                return None
-            session_id = session_id_of_window(w, live_agent)
-            cached = tracker.snapshot_for(w.id)
-            identity_matches = tracker.identities.get(w.id, agent_identity(w)) == agent_identity(w)
-            if cached is not None and cached.agent == live_agent and cached.session_id == session_id and identity_matches:
-                # Keep the published state (including debounce/done holds), but
-                # never reuse stale window/session metadata from that snapshot.
-                current, _ = snapshot_for_window(w, previous=cached.state)
-                return replace(current, state=cached.state, generation=cached.generation) if current is not None else None
-            # Do not consume dirty flags, advance debounce timers or publish state
-            # as a side effect of a read-only remote-control request. In particular
-            # do not carry a different agent's previous state into arbitration.
-            current = tracker.live_snapshot(w)[0]
-            generation = tracker.generations.get(w.id, 0) + (0 if w.id in tracker.identities and identity_matches else 1)
-            return replace(current, generation=generation) if current is not None else None
-
         if action == 'list':
-            records = [agent_record(s, w) for w in sorted(windows, key=lambda w: w.id) if (s := snapshot(w)) is not None]
+            records = [agent_record(s, w) for w in sorted(windows, key=lambda w: w.id) if (s := _query_snapshot(boss, w)) is not None]
             for record in records:
                 record['cursor'] = agent_event_cursor(boss)
             return json.dumps(records, sort_keys=True)
         selected = windows[0]
-        current = snapshot(selected)
+        current = _query_snapshot(boss, selected)
         result: Any = None
         if current is not None:
             result = agent_record(current, selected)
@@ -140,35 +216,7 @@ position; visible is the current visual screen. Neither includes full scrollback
             if action == 'inspect':
                 result.update(service_for(boss).inspect(selected))
             if action == 'explain':
-                screen = selected.agent_detection_snapshot()
-                match = detect(current.agent, screen)
-                candidate, visible_idle = snapshot_for_window(selected, screen, current.state)
-                cached = tracker.snapshot_for(selected.id)
-                matching_cache = (
-                    cached is not None
-                    and cached.agent == current.agent
-                    and cached.session_id == current.session_id
-                    and tracker.identities.get(selected.id, agent_identity(selected)) == agent_identity(selected)
-                )
-                result = {
-                    'record': result,
-                    'state_source': 'tracker_cache' if matching_cache else 'live_observation',
-                    'tracker_state': cached.state.value if matching_cache else None,
-                    'arbitrated_state': candidate.state.value if candidate is not None else None,
-                    'authority': authority_for(current.agent).value,
-                    'status_scope': status_scope(selected.program_status.as_list(), current.session_id),
-                    'visible_idle': visible_idle,
-                    'screen': {
-                        'source': 'agent_detection_snapshot',
-                        'state': match.state.value,
-                        'manifest': match.manifest.id if match.manifest is not None else None,
-                        'rule': match.rule.id if match.rule is not None else None,
-                        'region': match.rule.region if match.rule is not None else None,
-                        'priority': match.rule.priority if match.rule is not None else None,
-                        'evidence': match.evidence,
-                        'skipped': match.skipped,
-                    },
-                }
+                result = explain_agent(boss, selected, current)
             elif action == 'read':
                 text = '\n'.join(selected.agent_detection_snapshot().lines) if extent == 'detection' else selected.as_text()
                 result = {

@@ -57,6 +57,8 @@ class PromptWaiter(Waiter):
                                 state = 'idle'
                             elif kind in ('permission.asked', 'question.asked'):
                                 state = 'blocked'
+                            elif kind == 'session.error':
+                                state = 'error'
                     if state in ('working', 'blocked'):
                         self.spec['active'] = True
                         if state == 'working':
@@ -104,7 +106,7 @@ expected_binding/int: Expected binding revision
 request_id/str: Bounded submission deduplication key
 wait/bool: Wait for post-submit activity and settlement
 timeout_ms/int: Total timeout, 1..300000 milliseconds
-until/str: Comma-separated idle,done,blocked settlement states
+until/str: Comma-separated idle,done,blocked,error settlement states
 """
     options_spec = (
         (agent_control.options_spec or '')
@@ -123,8 +125,8 @@ Total wait timeout in milliseconds, 1..300000.
 
 
 --until
-default=idle,done,blocked
-Comma-separated settlement states: idle, done, blocked.
+default=idle,done,blocked,error
+Comma-separated settlement states: idle, done, blocked, error.
 """
     )
     args = RemoteCommand.Args(spec='TEXT', json_field='text', count=1)
@@ -158,9 +160,9 @@ Comma-separated settlement states: idle, done, blocked.
             wait = False
         if type(wait) is not bool:
             reject('wait must be a boolean')
-        until = get('until') or 'idle,done,blocked'
-        if not isinstance(until, str) or any(s not in ('idle', 'done', 'blocked') for s in until.split(',')):
-            reject('until must contain comma-separated idle,done,blocked states')
+        until = get('until') or 'idle,done,blocked,error'
+        if not isinstance(until, str) or any(s not in ('idle', 'done', 'blocked', 'error') for s in until.split(',')):
+            reject('until must contain comma-separated idle,done,blocked,error states')
         timeout = get('timeout_ms')
         timeout = 300000 if timeout is None else timeout
         if type(timeout) is not int or not 1 <= timeout <= 300000:

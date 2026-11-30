@@ -219,6 +219,14 @@ class AgentWaitTest(unittest.TestCase):
         self.mod.wake_waiters(self.boss, 1)
         self.assertEqual(self.sent[0]['reason'], 'changed')
 
+    def test_wait_until_error_after_working(self):
+        self.payload.update(until='error', require_working=True, after_seq=0)
+        events = [{'seq': 1, 'snapshot': {'state': 'working', 'generation': 1}}, {'seq': 2, 'snapshot': {'state': 'error', 'generation': 1}}]
+        self.tracker.event_batch = lambda *a: {'reason': 'changed', 'events': events, 'next_seq': 2}
+        result = json.loads(self.request())
+        self.assertEqual(result['reason'], 'changed')
+        self.assertEqual(result['events'][-1]['snapshot']['state'], 'error')
+
 
 if __name__ == '__main__':
     unittest.main()

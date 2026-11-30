@@ -33,7 +33,7 @@ def validate(get: Any) -> dict:
         result[key] = value
     until = get('until', 'changed')
     if not isinstance(until, str) or (
-        until != 'changed' and (not until or any(s not in {'idle', 'working', 'blocked', 'done', 'unknown'} for s in until.split(',')))
+        until != 'changed' and (not until or any(s not in {'idle', 'working', 'blocked', 'done', 'error', 'unknown'} for s in until.split(',')))
     ):
         raise RemoteControlErrorWithoutTraceback('Invalid until')
     result['until'] = until

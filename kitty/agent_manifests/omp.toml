@@ -22,12 +22,12 @@
 # The model glyph (◒, ⟳) sits in both states and must never be read as
 # activity.
 id = "omp"
-version = "2026.11.27.1"
-updated_at = "2026-11-27T00:00:00Z"
+version = "2026.11.30.1"
+updated_at = "2026-11-30T00:00:00Z"
 aliases = ["oh-my-pi"]
-# Older omp versions do not emit OSC 7501 in kitty. Keep screen detection for
-# those versions rather than depending on newer native lifecycle reports.
-state_authority = "identity_only"
+# OMP 19.3 reports every run transition through an app-tagged OSC 7501 root.
+# Older versions and disabled reporting still fall back to the screen rules.
+state_authority = "full_lifecycle"
 
 [resume]
 argv = ["omp", "--resume={session}"]

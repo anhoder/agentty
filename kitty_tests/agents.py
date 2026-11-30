@@ -200,8 +200,8 @@ class TestAgents(BaseTest):
         self.ae(authority_for('opencode'), StateAuthority.full_lifecycle)
         self.ae(authority_for('claude'), StateAuthority.identity_only)
         self.ae(authority_for('codex'), StateAuthority.identity_only)
-        # omp has screen rules, so a report does not get to override them
-        self.ae(authority_for('omp'), StateAuthority.identity_only)
+        # Modern OMP reports the whole lifecycle; older versions use screen rules.
+        self.ae(authority_for('omp'), StateAuthority.full_lifecycle)
         # An agent with no manifest has no screen rules at all, so a report is
         # the only evidence there is
         self.ae(authority_for('mastracode'), StateAuthority.full_lifecycle)
@@ -259,6 +259,28 @@ class TestAgents(BaseTest):
             with self.subTest(lines=lines):
                 self.ae(detect('omp', screen(*lines, title='π > tmp')).state.value, 'idle')
 
+    def test_omp_native_status_overrides_idle_title_with_or_without_identity(self):
+        for session in ('', 'root', '/tmp/omp/session.jsonl'):
+            for state in ('working', 'blocked', 'idle', 'done', 'error'):
+                with self.subTest(session=session, state=state):
+                    statuses = [
+                        {'id': '', 'app': 'omp', 'state': state},
+                        {'id': 'root', 'app': 'omp', 'state': 'blocked'},
+                        {'id': '', 'app': 'other', 'state': 'blocked'},
+                    ]
+                    self.ae(state_from_signals('omp', statuses, screen(title='π > tmp'), session_id=session), AgentState(state))
+
+    def test_omp_unattributable_reports_leave_screen_detection_in_control(self):
+        for statuses in (
+            [],
+            [{'id': 'root', 'app': 'omp', 'state': 'error'}],
+            [{'id': '', 'app': 'other', 'state': 'error'}],
+            [{'id': '', 'state': 'error'}],
+        ):
+            with self.subTest(statuses=statuses):
+                self.ae(state_from_signals('omp', statuses, screen(title='π > tmp'), session_id='root'), AgentState.idle)
+                self.ae(state_from_signals('omp', statuses, screen(title='π ⠙ tmp'), session_id='root'), AgentState.working)
+
     # detection
 
     def test_codex_title_spinner_cycle(self):
@@ -310,8 +332,7 @@ class TestAgents(BaseTest):
                     {'id': '', 'app': 'opencode', 'state': state},
                     {'id': 'ses_other', 'app': 'opencode', 'state': 'blocked'},
                 ]
-                expected = AgentState.done if state == 'error' else AgentState(state)
-                self.ae(state_from_signals('opencode', statuses, quiet), expected)
+                self.ae(state_from_signals('opencode', statuses, quiet), AgentState(state))
         for statuses in (
             [{'id': 'ses_other', 'app': 'opencode', 'state': 'working'}],
             [{'id': '', 'app': 'other', 'state': 'working'}],
@@ -333,6 +354,8 @@ class TestAgents(BaseTest):
         self.ae(state_from_signals('opencode', statuses, working, session_id='root'), AgentState.blocked)
         statuses[0] = {'id': 'root', 'state': 'done'}
         self.ae(state_from_signals('opencode', statuses, working, session_id='root'), AgentState.done)
+        statuses[0] = {'id': 'root', 'state': 'error'}
+        self.ae(state_from_signals('opencode', statuses, working, session_id='root'), AgentState.error)
 
     def test_root_idle_does_not_hide_busy_child_session(self):
         statuses = [
@@ -362,10 +385,10 @@ class TestAgents(BaseTest):
         self.ae(state_from_signals('claude', [{'state': 'done'}], busy), AgentState.working)
 
     def test_state_icons_are_stable(self):
-        self.ae([state_icon(s) for s in AgentState], ['\xb7', '\u27f3', '\u25cf', '\u2713', '?'])
+        self.ae([state_icon(s) for s in AgentState], ['\xb7', '\u27f3', '\u25cf', '\u2713', '✗', '?'])
 
     def test_state_codes_are_stable(self):
-        self.ae([state_code(s) for s in AgentState], [1, 2, 3, 4, 0])
+        self.ae([state_code(s) for s in AgentState], [1, 2, 3, 4, 5, 0])
 
 
     def test_mark_idle_agent_as_unseen_done(self):
@@ -923,7 +946,7 @@ class TestAgentTimerLifecycle(BaseTest):
         boss = SimpleNamespace(
             agent_sidebar_enabled=False, agent_sidebar_timer=0, agent_sidebar_flush_timer=0, _agent_debounce_timer=0,
             agent_tracker=AgentTracker(), window_id_map={window.id: window}, all_windows=(window,),
-            all_tab_managers=(manager,), active_window=None, notify_agent_done=lambda snapshot: None,
+            all_tab_managers=(manager,), active_window=None, notify_agent_outcome=lambda snapshot: None,
             agent_sidebar_scope=lambda tm: (tm,),
         )
         for name in ('restore_agent_sidebar_state', 'refresh_agent_sidebars', 'flush_agent_sidebar_updates', '_flush_agent_sidebar_updates', '_refresh_agent_sidebar_scope'):
@@ -1182,6 +1205,46 @@ class TestAgentTracker(BaseTest):
         tracker.refresh_window(window, now=104.0)
         self.ae(tracker.snapshot_for(window.id).state, AgentState.working)
         self.assertNotIn(window.id, tracker.unseen_done)
+
+    def test_authoritative_error_never_becomes_unseen_completion(self):
+        for focused in (False, True):
+            with self.subTest(focused=focused):
+                window = FakeWindow(focused=focused)
+                window.child.foreground_processes = [{'cmdline': ['opencode']}]
+                window.status = [{'id': '', 'app': 'opencode', 'state': 'working'}]
+                tracker = AgentTracker()
+                tracker.observe(window)
+                window.status[0]['state'] = 'error'
+                tracker.observe(window)
+                self.ae(tracker.snapshot_for(window.id).state, AgentState.error)
+                self.assertNotIn(window.id, tracker.unseen_done)
+                window.is_focused = not focused
+                tracker.observe(window)
+                self.ae(tracker.snapshot_for(window.id).state, AgentState.error)
+                window.status[0]['state'] = 'working'
+                tracker.observe(window)
+                self.ae(tracker.snapshot_for(window.id).state, AgentState.working)
+
+    def test_omp_native_error_and_interrupt_are_not_completed_turns(self):
+        from kitty.program_status import ProgramStatus
+
+        for session in ('', '/tmp/omp/session.jsonl'):
+            for focused in (False, True):
+                with self.subTest(session=session, focused=focused):
+                    window = FakeWindow(title='π > tmp', focused=focused)
+                    window.child.foreground_processes = [{'cmdline': ['omp']}]
+                    window.user_vars = {'KITTY_AGENT_SESSION_PATH': session} if session else {}
+                    window.program_status = ProgramStatus()
+                    tracker = AgentTracker()
+                    for state in ('working', 'error', 'working', 'idle', 'working', 'done'):
+                        window.program_status.handle_escape_code(f'state={state}:app=omp'.encode())
+                        tracker.observe(window)
+                        self.ae(tracker.snapshot_for(window.id).state.value, state)
+                        self.ae(window.id in tracker.unseen_done, state == 'done' and not focused)
+                    window.program_status.handle_escape_code(b'state=clear')
+                    window.osc_title = 'π ⠙ tmp'
+                    tracker.observe(window)
+                    self.ae(tracker.snapshot_for(window.id).state, AgentState.working)
 
     def test_full_lifecycle_without_usable_report_still_reads_screen(self):
         from unittest.mock import Mock

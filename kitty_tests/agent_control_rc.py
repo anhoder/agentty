@@ -134,7 +134,7 @@ class AgentControlRC(unittest.TestCase):
         self.rejected()
 
     def test_live_states(self):
-        for state in ('blocked', 'working', 'unknown'):
+        for state in ('blocked', 'working', 'error', 'unknown'):
             self.window.state = state
             self.rejected()
 

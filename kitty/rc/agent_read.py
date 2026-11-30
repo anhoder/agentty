@@ -142,7 +142,7 @@ class HistoryWaiter(Waiter):
                 now,
                 valid,
                 identity=current,
-                working=state not in ('idle', 'done', None, 'unknown'),
+                working=state not in ('idle', 'done', 'error', None, 'unknown'),
                 unknown=state in (None, 'unknown'),
             )
             if action.kind == 'wheel':

@@ -59,11 +59,11 @@ class AgentHistoryRC(TestCase):
         pending(boss)[waiter.key] = waiter
         return waiter, rows, responder
 
-    def tick(self, waiter, now, identity=None):
+    def tick(self, waiter, now, identity=None, state='idle'):
         with (
             patch('kitty.rc.agent_read.monotonic', return_value=now),
             patch('kitty.rc.agent_read.resolve_read_target', return_value=(waiter.window, identity or waiter.identity)),
-            patch('kitty.rc.agent_read.live_state', return_value='idle'),
+            patch('kitty.rc.agent_read.live_state', return_value=state),
         ):
             waiter.poll(0)
 
@@ -80,6 +80,22 @@ class AgentHistoryRC(TestCase):
         self.tick(w, 0.32)
         self.tick(w, 0.35)
         self.assertTrue(w.closed)
+        result = json.loads(responder.send_data.call_args.args[0])
+        self.ae(result['restoration'], 'restored')
+        self.ae(result['text'], '4\n5\n6\n7\n8\n9\n10')
+
+    def test_failed_turn_does_not_abort_history_as_working(self):
+        import json
+
+        w, rows, responder = self.make_waiter()
+        self.tick(w, 0.02, state='error')
+        self.tick(w, 0.15, state='error')
+        rows[:] = ['3', '4', '5', '6', '7']
+        self.tick(w, 0.17, state='error')
+        self.tick(w, 0.30, state='error')
+        rows[:] = ['6', '7', '8', '9', '10']
+        self.tick(w, 0.32, state='error')
+        self.tick(w, 0.35, state='error')
         result = json.loads(responder.send_data.call_args.args[0])
         self.ae(result['restoration'], 'restored')
         self.ae(result['text'], '4\n5\n6\n7\n8\n9\n10')
