@@ -2067,6 +2067,7 @@ class Boss:
 
     def _refresh_agent_sidebar_scope(self, scope: tuple[TabManager, ...]) -> None:
         from .editors import editor_row
+        from .agent_diagnostics import agent_state_label
 
         # Keep cached project roots fresh if a directory becomes a Git worktree
         # while the sidebar is open; reuse them within this refresh only.
@@ -2086,7 +2087,7 @@ class Boss:
                     if snapshot is None:
                         continue
                     cwd = os.path.basename(snapshot.cwd) or snapshot.cwd
-                    detail = f'{cwd} · {snapshot.state.value}'
+                    detail = f'{cwd} · {agent_state_label(snapshot.state)}'
                     if strategy == 'agent':
                         group = group_key = snapshot.agent
                     elif strategy == 'tab':
@@ -2142,8 +2143,8 @@ class Boss:
             from .rc.agent_wait import wake_waiters
 
             wake_waiters(self, window_id)
-            if after is not None and after.state is AgentState.done and (before is None or before.state is not AgentState.done):
-                self.notify_agent_done(after)
+            if after is not None and after.state in (AgentState.done, AgentState.error) and (before is None or before.state is not after.state):
+                self.notify_agent_outcome(after)
             tab = window.tabref()
             tm_ref = tab.tab_manager_ref() if tab is not None else None
             if tm_ref is not None:
@@ -2163,19 +2164,23 @@ class Boss:
             self.agent_tracker.mark_dirty(window_id)
         self.flush_agent_sidebar_updates()
 
-    def notify_agent_done(self, snapshot: Any) -> None:
-        """Tell the user an agent finished, and focus it when clicked."""
+    def notify_agent_outcome(self, snapshot: Any) -> None:
+        """Tell the user a turn ended or failed, and focus it when clicked."""
         window = self.window_id_map.get(snapshot.window_id)
         if window is None:
             return
         cmd = self.notification_manager.create_notification_cmd()
-        cmd.title = f'{snapshot.agent} finished'
-        cmd.body = snapshot.title or os.path.basename(snapshot.cwd) or snapshot.cwd
+        outcome = 'turn failed' if snapshot.state is AgentState.error else 'turn ended'
+        cmd.title = f'{snapshot.agent} {outcome}'
+        cmd.body = (snapshot.title or os.path.basename(snapshot.cwd) or snapshot.cwd) + ' · Result not verified'
         window_id = snapshot.window_id
+        from .agents import agent_identity
+        identity = agent_identity(window)
+        cmd.identifier = f'agentty-{outcome.replace(" ", "-")}-{window_id}-{snapshot.generation}'
 
         def on_activation(c: Any, which: int) -> None:
             del c, which
-            if (w := self.window_id_map.get(window_id)) is not None:
+            if (w := self.window_id_map.get(window_id)) is window and agent_identity(w) == identity:
                 self.set_active_window(w, switch_os_window_if_needed=True)
 
         cmd.on_activation = on_activation
@@ -2191,6 +2196,26 @@ class Boss:
             tab_manager.agent_sidebar_enabled = True
         self.agent_tracker.mark_all_dirty(tuple(window.id for window in self.all_windows))
         self.flush_agent_sidebar_updates()
+
+    @ac('tab', 'Focus the next agent needing input or with an unread turn ending')
+    def focus_next_agent(self) -> None:
+        from .agent_attention import focus_next_agent
+        focus_next_agent(self)
+
+    @ac('tab', 'Choose an agent needing input or with an unread turn ending')
+    def show_agent_attention(self) -> None:
+        from .agent_attention import choose_attention_agent
+        choose_attention_agent(self)
+
+    @ac('debug', 'Explain the active agent state and available integration support')
+    def show_agent_diagnostics(self) -> None:
+        from .agent_diagnostics import show_agent_diagnostics
+        show_agent_diagnostics(self)
+
+    @ac('session', 'Open projects, start an agent workspace, or save and restore a project layout')
+    def show_project_workspace(self) -> None:
+        from .project_workspace import show_project_workspace
+        show_project_workspace(self)
 
     @ac('tab', 'Focus the native AI agents sidebar or return to the terminal')
     def focus_sidecar(self) -> None:
@@ -2270,6 +2295,11 @@ class Boss:
                     tm.update_native_agents_sidebar()
             elif command == 'hide' and self.agent_sidebar_enabled:
                 self.toggle_sidecar()
+            elif command in ('attention', 'next_attention', 'diagnostics', 'projects'):
+                set_agents_sidebar_focus(os_window_id, False)
+                action = {'attention': 'show_agent_attention', 'next_attention': 'focus_next_agent',
+                          'diagnostics': 'show_agent_diagnostics', 'projects': 'show_project_workspace'}[command]
+                getattr(self, action)()
             return
         window = self.window_id_map.get(window_id)
         if window is None or not any(w is window for tm in scope for tab in tm for w in tab):
@@ -2278,6 +2308,10 @@ class Boss:
             set_agents_sidebar_focus(os_window_id, False)
             if (target_os_window_id := self.set_active_window(window, switch_os_window_if_needed=True)) is not None:
                 set_agents_sidebar_focus(target_os_window_id, False)
+        elif command == 'diagnostics':
+            set_agents_sidebar_focus(os_window_id, False)
+            from .agent_diagnostics import show_agent_diagnostics
+            show_agent_diagnostics(self, window)
         elif command == 'mark_unread':
             if any(row.window_id == window_id and row.kind == 'editor' for row in source.agent_sidebar_rows):
                 return
@@ -2390,7 +2424,7 @@ class Boss:
         self.mappings.push_keyboard_mode(new_mode)
 
     def dispatch_agents_sidebar_shortcut(self, ev: KeyEvent) -> bool:
-        """Dispatch only configured sidebar focus/visibility actions, never terminal input."""
+        """Dispatch configured workspace navigation actions, never terminal input."""
         from .keys import get_shortcut
 
         mappings = self.mappings
@@ -2402,8 +2436,12 @@ class Boss:
         if not matches or matches[0].is_sequence:
             return False
         actions = get_options().alias_map.resolve_aliases(matches[0].definition, MapType.MAP)
-        if len(actions) != 1 or actions[0].args or actions[0].func not in ('focus_sidecar', 'toggle_sidecar'):
+        if len(actions) != 1 or actions[0].args or actions[0].func not in (
+            'focus_sidecar', 'toggle_sidecar', 'focus_next_agent', 'show_agent_attention', 'show_agent_diagnostics', 'show_project_workspace',
+        ):
             return False
+        if actions[0].func not in ('focus_sidecar', 'toggle_sidecar') and (tm := self.active_tab_manager) is not None:
+            set_agents_sidebar_focus(tm.os_window_id, False)
         getattr(self, actions[0].func)()
         return True
 

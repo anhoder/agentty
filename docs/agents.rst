@@ -27,6 +27,49 @@ The Agents and Editors sidebar backgrounds follow the window's effective
 opaque. When the background is translucent, the sidebar's separate native
 material is disabled so it does not obscure the window transparency.
 
+Attention and projects
+----------------------
+
+Use :kbd:`Cmd+Shift+J` (``focus_next_agent``) to focus the next agent that
+needs input or has an unread turn ending. :kbd:`Cmd+Shift+A`
+(``show_agent_attention``) opens a filtered chooser. Input requests appear first;
+the normal sidebar keeps its existing grouping and order. Both actions inspect
+live windows even when the sidebar is hidden. Choosing an entry rechecks its
+process and conversation identity; a closed or replaced agent is never silently
+substituted. Opening the chooser does not mark completions read. Actual terminal
+focus uses the existing read-clearing behavior and never answers or approves a
+request.
+
+The sidebar describes ``blocked`` as **Needs input**, ``done`` as **Turn
+ended**, and ``error`` as **Turn failed**. Failed turns use a red indicator and
+remain distinct from the blue turn-ended indicator. Neither a stopped turn nor
+an unread completion proves a task succeeded. Unknown state is not proof that
+no input is needed. The attention chooser includes failed turns as well as
+observed input requests and unread endings, not a complete provider task inbox.
+
+Open **Agent Support and Diagnostics** from the sidebar context menu, or run
+the ``show_agent_diagnostics`` action from the command palette. An agent row's
+**Explain Agent State** item diagnoses that exact terminal. The existing pager
+shows live arbitration separately from presentation holds and unread status,
+with a support matrix generated from shipped manifests and reporter metadata.
+It omits terminal text, history, prompts, credentials and session-reference
+values; it does not install integrations or actively scroll agent history.
+Local installation status describes Kitty's configuration environment, not proof
+that the selected CLI loaded the reporter. Recognition, screen rules, session
+reporting and resume prerequisites are separate levels; the matrix is not a
+claim that every CLI version was tested. Provider observations do not provide
+automatic approvals or confirmed cancellation.
+
+:kbd:`Cmd+Option+P` opens ``show_project_workspace``. See
+:ref:`project_workspace` for project startup, linked editor navigation and
+previewed layout recovery. These actions are also available from the command
+palette and sidebar context menu. Rebind the defaults in :file:`kitty.conf`::
+
+    map cmd+shift+j focus_next_agent
+    map cmd+shift+a show_agent_attention
+    map cmd+alt+p show_project_workspace
+
+
 Sidebar font
 ------------
 
@@ -219,10 +262,19 @@ of the window: the title, the OSC 9;4 progress payload, the bottom few
 non-empty lines, the prompt box interior, the text below the last horizontal
 rule, and so on. Every rule is evaluated and the highest-priority match wins.
 
-For oh-my-pi, the ``π !`` attention title and visible Ask forms (including
+For oh-my-pi (OMP 19.3 and newer), native OSC 7501 lifecycle reports take
+priority over screen markers. The root record must carry ``app=omp``; it
+describes the current terminal even when its session identity is a file path.
+LLM failures report ``error`` (**Turn failed**); user interruptions report
+``idle``, not a completed turn. Native ``done`` reports still mean **Turn ended**,
+not task success. No additional extension is needed for these native reports.
+
+Older OMP versions, or sessions with program-status reporting disabled, retain
+screen detection: the ``π !`` attention title and visible Ask forms (including
 collapsed forms) indicate ``blocked`` while an answer is pending. Form detection
 takes priority over idle or working title markers; a normal composer is not
-treated as a question.
+treated as a question. Without native reporting, error text alone is not used
+to infer a failed turn.
 
 Two properties follow from this design and are worth knowing:
 
@@ -235,11 +287,12 @@ Two properties follow from this design and are worth knowing:
   say nothing about what the agent is doing, and guessing from them would flip
   a working agent to idle while the user is only reading back.
 
-The displayed states are ``working``, ``blocked``, ``done``, ``idle`` and
-``unknown``. ``done`` only ever comes from a program-status record, since
-completion is not something the screen can show reliably. ``unknown`` means the
-process is a recognized agent but kitty ships no rules for it, so its activity
-genuinely cannot be read; it is reported rather than guessing ``idle``.
+The displayed states are ``working``, ``blocked``, ``done``, ``error``, ``idle``
+and ``unknown``. An attributable program-status error is reported as ``error``,
+not ``done``. Screen-only completion detection cannot distinguish a failed turn
+without an error report. ``unknown`` means the process is a recognized agent but
+kitty ships no rules for it, so its activity genuinely cannot be read; it is
+reported rather than guessing ``idle``.
 
 When a screen-detected agent finishes while its window is not focused, kitty
 keeps ``done`` instead of immediately returning to ``idle``. Viewing the
@@ -462,7 +515,7 @@ One-shot agent waits
   starts at the current global cursor, not at the beginning of retained history.
   A cursor ahead of the current cursor is rejected.
 * ``--until``: ``changed`` (default), or comma-separated states from ``idle``,
-  ``working``, ``blocked``, ``done`` and ``unknown``.
+  ``working``, ``blocked``, ``done``, ``error`` and ``unknown``.
 * ``--require-working``: off by default. For state-filtered waits, require an
   observed ``working`` event after the cursor in the same generation before a
   matching state event. It does not change ``--until changed`` behavior.

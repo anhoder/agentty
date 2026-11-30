@@ -4989,6 +4989,10 @@ map(
     only='macos',
 )
 
+map('Next agent needing attention', 'focus_next_agent cmd+shift+j focus_next_agent', only='macos')
+map('Choose an agent needing attention', 'show_agent_attention cmd+shift+a show_agent_attention', only='macos')
+map('Open projects', 'show_project_workspace cmd+alt+p show_project_workspace', only='macos')
+
 map(
     'Unicode input',
     'input_unicode_character --allow-fallback=shifted,ascii kitty_mod+u kitten unicode_input',

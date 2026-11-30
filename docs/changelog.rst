@@ -13,6 +13,20 @@ Recent major new features
   :opt:`window_zoom_animation`, retaining Spring as the default. Text and images
   stay at their original pixel size in every style.
 
+- macOS: Sign nightly DMGs with a fixed self-signed certificate from repository
+  secrets instead of build-specific ad-hoc identities. Import signing material
+  into a temporary CI keychain and remove it after packaging. The first switch
+  from an ad-hoc build requires fresh privacy permission approval.
+
+- Agents: Add an attention chooser and next-agent shortcut for observed input
+  requests and unread turn endings, with live identity checks before focus.
+  Describe ended turns separately from task success, and expose privacy-limited
+  state diagnostics and generated integration support information.
+
+- Projects: Add a Session-backed workspace entry for live worktree navigation,
+  agent/editor plus shell startup, explicit diff/check commands, and saved layout
+  previews with deliberate execution and optional manifest-based agent resume.
+
 - macOS: During pane spring transitions, preserve unchanged pane contents when
   refreshing ordinary opaque terminals. Global visual changes and composited
   effects continue to refresh the complete cached frame.

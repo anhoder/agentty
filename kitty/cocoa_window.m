@@ -2850,12 +2850,18 @@ static NSColor *KittySidebarSeparatorColor(void) {
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Agent and sidebar actions"] autorelease];
     if (window_id && (editor || entries_by_id[node])) {
         if (!editor) [self addMenuItemTo:menu title:@"Mark as Unread" command:"mark_unread" windowID:window_id];
+        if (!editor) [self addMenuItemTo:menu title:@"Explain Agent State…" command:"diagnostics" windowID:window_id];
         [self addMenuItemTo:menu title:@"New Window Here" command:"new_window" windowID:window_id];
         [self addMenuItemTo:menu title:@"Copy Working Directory" command:"copy_cwd" windowID:window_id];
         [menu addItem:[NSMenuItem separatorItem]];
         [self addMenuItemTo:menu title:editor ? @"Close Editor Window…" : @"Close Agent Window…" command:"close" windowID:window_id];
         [menu addItem:[NSMenuItem separatorItem]];
     }
+    [self addMenuItemTo:menu title:@"Next Agent Needing Attention" command:"next_attention" windowID:0];
+    [self addMenuItemTo:menu title:@"Agents Needing Attention…" command:"attention" windowID:0];
+    [self addMenuItemTo:menu title:@"Projects…" command:"projects" windowID:0];
+    [self addMenuItemTo:menu title:@"Agent Support and Diagnostics…" command:"diagnostics" windowID:0];
+    [menu addItem:[NSMenuItem separatorItem]];
     [self addMenuItemTo:menu title:@"Increase Sidebar Width" command:"width_increase" windowID:0];
     [self addMenuItemTo:menu title:@"Decrease Sidebar Width" command:"width_decrease" windowID:0];
     [self addMenuItemTo:menu title:@"Expand All Groups" command:"expand_all" windowID:0];
@@ -3075,7 +3081,8 @@ static NSColor *KittySidebarSeparatorColor(void) {
     switch (state) {
         case 2: return [NSColor systemOrangeColor];
         case 3: return [NSColor systemRedColor];
-        case 4: return [NSColor systemGreenColor];
+        case 4: return [NSColor systemBlueColor];
+        case 5: return [NSColor systemRedColor];
         default: return [NSColor secondaryLabelColor];
     }
 }
