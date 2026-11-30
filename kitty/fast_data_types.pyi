@@ -936,6 +936,7 @@ def native_tab_group_order(os_window_id: int) -> tuple[int, ...] | None:
     pass
 
 def set_scrollback_search(os_window_id: int, window_id: int, query: str, status: str, visible: bool, focus: bool = False) -> None: ...
+def cocoa_update_command_blocks(os_window_id: int, window_id: int) -> None: ...
 def set_agents_sidebar(
     os_window_id: int,
     enabled: bool,

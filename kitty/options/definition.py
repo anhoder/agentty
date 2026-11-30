@@ -4384,6 +4384,14 @@ Requires :ref:`shell integration <shell_integration>` to work.
 """,
 )
 
+map(
+    'Toggle inline command blocks',
+    'show_command_blocks cmd+shift+h show_command_blocks',
+    only='macos',
+    long_text='Toggle inline shell command markers and the selected block toolbar, with folding, sharing, session bookmarks and copying.'
+    ' Requires :ref:`shell integration <shell_integration>`. Enabled by default on macOS.',
+)
+
 map('Search scrollback', 'search_scrollback kitty_mod+/ search_scrollback')
 map('Next scrollback search match', 'search_next cmd+g search_next', only='macos')
 map('Previous scrollback search match', 'search_previous cmd+shift+g search_previous', only='macos')

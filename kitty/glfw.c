@@ -167,6 +167,16 @@ cocoa_set_scrollback_search(PyObject *self UNUSED, PyObject *args) {
 #endif
 
 static PyObject *
+py_cocoa_update_command_blocks(PyObject *self UNUSED, PyObject *args) {
+    unsigned long long os_window_id, window_id;
+    if (!PyArg_ParseTuple(args, "KK", &os_window_id, &window_id)) return NULL;
+#ifdef __APPLE__
+    cocoa_update_command_blocks((id_type)os_window_id, (id_type)window_id);
+#endif
+    Py_RETURN_NONE;
+}
+
+static PyObject *
 py_cocoa_show_pane_switcher(PyObject *self UNUSED, PyObject *args) {
     unsigned long long os_window_id, tab_id, active_id;
     PyObject *rows;
@@ -4572,6 +4582,7 @@ static PyMethodDef module_methods[] = {
     METHODB(set_agents_sidebar_focus, METH_VARARGS),
     METHODB(sync_agents_sidebar_editor_selection, METH_VARARGS),
     {"cocoa_show_pane_switcher", (PyCFunction)py_cocoa_show_pane_switcher, METH_VARARGS, ""},
+    {"cocoa_update_command_blocks", (PyCFunction)py_cocoa_update_command_blocks, METH_VARARGS, "Refresh inline live terminal command controls."},
     METHODB(set_native_tab_title, METH_VARARGS),
     METHODB(get_content_scale_for_window, METH_NOARGS),
     METHODB(ring_bell, METH_VARARGS),

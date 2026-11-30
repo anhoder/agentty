@@ -56,6 +56,8 @@ typedef enum {
 void cocoa_focus_window(void *w);
 bool cocoa_prepare_pane_animation(void *os_window, monotonic_t now);
 void cocoa_update_search_overlay(void *os_window);
+// Refresh pane-local live command markers after toggling the Screen setting.
+void cocoa_update_command_blocks(id_type os_window_id, id_type window_id);
 // OSWindow pointers, not NSWindow/GLFWwindow pointers. Rows are (window_id, title)
 // pairs for the active stack tab. Opening/cycling never changes pane focus;
 // completion calls boss.pane_switcher_done(tab_id, selected_id), or 0 on cancel.

@@ -547,6 +547,8 @@ set_scrollback_search(id_type os_window_id, id_type window_id, const char *query
     position_search_overlay(osw);
 }
 
+#include "command_blocks_native.h"
+
 
 static PaneAnimationRect
 pane_animation_rect(const Window *w) {
@@ -665,6 +667,7 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
 void
 cocoa_update_search_overlay(void *ptr) {
     position_search_overlay(ptr);
+    position_command_blocks(ptr);
 }
 
 static const void *kitty_pane_switcher_key = &kitty_pane_switcher_key;

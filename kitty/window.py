@@ -2857,6 +2857,16 @@ class Window:
                 window.screen.paste_bytes(sanitized)
                 window.send_key('enter')
 
+    @ac('sc', 'Toggle inline command blocks with selection, folding, sharing, bookmarks and copying on macOS (requires shell integration)')
+    def show_command_blocks(self) -> None:
+        if is_macos:
+            from .fast_data_types import cocoa_update_command_blocks
+
+            self.screen.set_command_blocks_enabled(not self.screen.command_blocks_enabled)
+            cocoa_update_command_blocks(self.os_window_id, self.id)
+        else:
+            get_boss().show_error('Command blocks', 'Inline command block controls are available on macOS only.')
+
     def show_cmd_output(self, which: CommandOutput, title: str = 'Command output', as_ansi: bool = True, add_wrap_markers: bool = True) -> None:
         text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers)
         text = text.replace('\r\n', '\n').replace('\r', '\n')
