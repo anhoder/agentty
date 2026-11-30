@@ -491,13 +491,14 @@ def window_for_session_name(boss: BossType, session_name: str, allow_fallback: b
 seen_session_paths: dict[str, str] = {}
 
 
-def create_session(boss: BossType, path: str) -> tuple[str, bool]:
+def create_session(boss: BossType, path: str, *, sessions: Sequence[Session] | None = None) -> tuple[str, bool]:
+    """Create using the normal session runtime; supplied sessions are already parsed/previewed."""
     session_name = ''
     created_new_os_window = False
     native_tabs = boss.native_tabs_enabled()
     tab_group_members: dict[str, int] = {}
     focused_os_window = 0
-    for i, s in enumerate(create_sessions(get_options(), default_session=path)):
+    for i, s in enumerate(create_sessions(get_options(), default_session=path) if sessions is None else sessions):
         if i == 0:
             session_name = s.session_name
             if s.num_of_windows_in_definition == 0:  # leading new_os_window

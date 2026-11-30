@@ -37,6 +37,58 @@ You can also set the session in :file:`kitty.conf` via :opt:`startup_session`.
 Thus, it is very easy to create sessions and work on projects. To learn how to
 create more complex sessions, see :ref:`complex_sessions`.
 
+.. _project_workspace:
+
+Project workspace
+--------------------
+
+On macOS, :kbd:`Cmd+Option+P` opens the ``show_project_workspace`` action.
+It is also available from the command palette and Agents sidebar context menu.
+The entry lists live projects using their Git worktree root, or normalized
+working directory outside Git, with separate agent, editor and shell counts.
+Two worktrees remain separate projects. Project paths, not session basenames,
+identify saved layouts opened through this entry.
+
+Choose a live project to focus one of its terminals, focus a linked terminal
+editor, open a configured editor or shell, or start an agent with a companion
+shell. Starting a project requires an existing absolute directory and an
+available executable. The shipped startup choices are Claude, Codex, OpenCode,
+OMP and Pi; the project never supplies a hidden executable registry. Starting a
+CLI is not confirmation that it is ready or that a conversation was resumed.
+
+The diff action launches ``git diff`` in the selected project. It is the
+worktree's diff, not a claim of authorship by an individual agent. The check
+action asks for an explicit command and confirmation, executes argv directly
+(not shell operators), and keeps the resulting terminal open. Its actual
+output/exit result, not an agent's ``done`` state, is the evidence for a check.
+
+**Save project layout** uses existing Session serialization restricted to the
+selected project's windows. Foreground shell command capture is disabled;
+original launch intent and options can still be present. These session files
+can contain environment values and should be treated as private executable
+configuration, not portable harmless data. Default filenames under the Kitty
+configuration directory's ``projects`` subdirectory include a path-derived
+suffix so equally named worktrees do not overwrite each other. Existing files
+require overwrite confirmation; an empty/failed save leaves the old file intact.
+
+**Open saved project layout** lists saved session paths and accepts another
+absolute session-file path. If that exact project session is already live, it
+offers its existing windows rather than launching it again. Otherwise it shows
+the effective commands and actual session contents in the configured pager.
+Close the preview to choose **Execute previewed session** or **Cancel**; cancel
+is the default. The confirmed parsed contents are executed without rereading a
+possibly changed file. Missing directories/executables produce an error instead
+of silently selecting another project.
+
+Agent resume is off in the initial preview even when the global option is on.
+A separate explicit choice previews manifest-based agent resume, with a warning
+that it can use network credentials and incur costs. A manifest command and a
+valid reported conversation reference remain prerequisites. This is layout
+recovery and program restart, not live PTY survival or guaranteed task success.
+For automatic snapshot recovery, continue using :opt:`persist_session` and
+:opt:`resume_agents_on_restore`.
+
+
 
 .. _goto_session:
 
