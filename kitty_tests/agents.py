@@ -36,6 +36,57 @@ class TestAgents(BaseTest):
         self.assertIsNone(detect_agent([{'cmdline': ['/bin/zsh', '-l']}]))
         self.assertIsNone(detect_agent([]))
 
+    def test_management_invocations_are_not_agents(self):
+        # These are utility commands that happen to run an agent binary. They
+        # are short-lived and must not create a row in the Agents sidebar.
+        for cmdline in (
+            ['omp', 'update'],
+            ['omp', 'update', '--force'],
+            ['omp', 'completion', 'bash'],
+            ['omp', '--version'],
+            ['omp', '--alias', 'my-omp'],
+            ['omp', 'auth', 'export'],
+            ['omp', 'models'],
+            ['omp', 'git'],
+            ['opencode', 'update'],
+            ['opencode', 'upgrade'],
+            ['opencode', 'auth', 'login'],
+            ['opencode', 'models'],
+            ['opencode', 'serve'],
+            ['opencode', 'session', 'list'],
+            ['node', '/opt/opencode/bin/opencode', 'update'],
+            ['claude', 'mcp', 'list'],
+            ['claude', 'update'],
+            ['claude', '--version'],
+            ['claude', 'setup-token'],
+            ['codex', 'login'],
+            ['gemini', 'mcp'],
+            ['cursor-agent', 'login'],
+        ):
+            with self.subTest(cmdline=cmdline):
+                self.assertIsNone(detect_agent([{'cmdline': cmdline}]))
+
+        # Session and one-shot agent invocations are still recognized.
+        for cmdline, expected in (
+            (['omp'], 'omp'),
+            (['omp', '--resume', 'session-id'], 'omp'),
+            (['omp', '--agent', 'opencode'], 'omp'),
+            (['omp', 'explain this bug'], 'omp'),
+            (['omp', '-p', 'summarize'], 'omp'),
+            (['opencode'], 'opencode'),
+            (['opencode', 'run', 'fix it'], 'opencode'),
+            (['opencode', 'mini'], 'opencode'),
+            (['opencode', '/path/to/project'], 'opencode'),
+            (['node', '/opt/opencode/bin/opencode', 'run', 'x'], 'opencode'),
+            (['claude'], 'claude'),
+            (['claude', '--resume', 'abc'], 'claude'),
+            (['claude', '-p', 'hello'], 'claude'),
+            (['codex', 'exec', 'fix it'], 'codex'),
+            (['gemini', 'explain this'], 'gemini'),
+        ):
+            with self.subTest(cmdline=cmdline):
+                self.ae(detect_agent([{'cmdline': cmdline}]), expected)
+
     def test_detect_pi_from_resolved_node_entrypoint(self):
         for scope in ('@earendil-works', '@mariozechner'):
             path = f'/opt/homebrew/lib/node_modules/{scope}/pi-coding-agent/dist/cli.js'

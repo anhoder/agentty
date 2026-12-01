@@ -124,6 +124,127 @@ AGENT_EXECUTABLES: dict[str, str] = {
     'qwen': 'qwen',
 }
 
+# Invocations that manage the agent installation or its auxiliary tooling
+# instead of hosting an agent session. The shared set covers the verbs every
+# supported CLI uses for the same purpose; the per-agent table holds commands
+# specific to one CLI. These are short-lived commands, so showing them in the
+# Agents sidebar is noise (`omp update`, `opencode update`, `claude mcp`, ...).
+NON_AGENT_COMMANDS = frozenset((
+    'update',
+    'upgrade',
+    'install',
+    'uninstall',
+    'version',
+    'help',
+    'doctor',
+    'completion',
+    'completions',
+    '--version',
+    '-V',
+    '--help',
+    '-h',
+    '--completions',
+))
+NON_AGENT_COMMANDS_BY_AGENT: dict[str, frozenset[str]] = {
+    'omp': frozenset((
+        'acp',
+        'agents',
+        'anonymize',
+        'auth',
+        'auth-broker',
+        'auth-gateway',
+        'bash',
+        'bench',
+        'browser-relay',
+        'clip',
+        'collab',
+        'config',
+        'debug',
+        'dry-balance',
+        'gallery',
+        'gc',
+        'git',
+        'grep',
+        'grievances',
+        'if-bench',
+        'images',
+        'join',
+        'login',
+        'models',
+        'mv',
+        'play',
+        'plugin',
+        'predict',
+        'ps',
+        'read',
+        'render',
+        'say',
+        'search',
+        'session',
+        'setup',
+        'sh',
+        'share',
+        'shell',
+        'skill',
+        'ssh',
+        'stats',
+        'stream',
+        'tiny-models',
+        'token',
+        'toks',
+        'ttsr',
+        'usage',
+        'worktree',
+        'zsh',
+        '--alias',
+    )),
+    'opencode': frozenset((
+        'acp',
+        'api',
+        'auth',
+        'debug',
+        'github',
+        'mcp',
+        'models',
+        'pair',
+        'plugin',
+        'reload',
+        'serve',
+        'service',
+        'session',
+        'stats',
+        '-v',
+        '--wizard',
+    )),
+    'claude': frozenset((
+        'agents',
+        'auth',
+        'config',
+        'mcp',
+        'migrate-installer',
+        'plugin',
+        'plugins',
+        'setup-token',
+        '-v',
+    )),
+    'codex': frozenset((
+        'apply',
+        'debug',
+        'login',
+        'logout',
+        'mcp',
+        'proto',
+    )),
+    'gemini': frozenset((
+        'extensions',
+        'mcp',
+    )),
+    'cursor': frozenset((
+        'login',
+        'logout',
+    )),
+}
+
 
 def _executable_name(value: str) -> str:
     name = os.path.basename(value).lower()
@@ -132,25 +253,44 @@ def _executable_name(value: str) -> str:
     return name
 
 
-def _candidate_names(process: Mapping[str, Any]) -> Sequence[str]:
+def _candidate_names(process: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
     cmdline = process.get('cmdline')
     if not cmdline:
         return ()
-    names = [_executable_name(str(cmdline[0]))]
-    if names[0] in {'env', 'node', 'bun', 'deno', 'python', 'python3', 'ruby', 'java'} and len(cmdline) > 1:
-        names.append(_executable_name(str(cmdline[1])))
+    names = [(_executable_name(str(cmdline[0])), 1)]
+    if names[0][0] in {'env', 'node', 'bun', 'deno', 'python', 'python3', 'ruby', 'java'} and len(cmdline) > 1:
+        names.append((_executable_name(str(cmdline[1])), 2))
         script = str(cmdline[1]).replace('\\', '/')
         if any(script.endswith(f'/{scope}/pi-coding-agent/dist/cli.js') for scope in ('@earendil-works', '@mariozechner')):
-            names.append('pi')
+            names.append(('pi', 2))
     return tuple(names)
 
 
+def _is_non_agent_invocation(agent: str, args: Sequence[Any]) -> bool:
+    if not args:
+        return False
+    command = str(args[0])
+    if command in NON_AGENT_COMMANDS:
+        return True
+    commands = NON_AGENT_COMMANDS_BY_AGENT.get(agent)
+    return commands is not None and command in commands
+
+
 def detect_agent(processes: Sequence[Mapping[str, Any]]) -> str | None:
-    """Return the first recognized foreground agent, if any."""
+    """Return the first recognized foreground agent, if any.
+
+    Management invocations of an agent binary are not agent sessions and are
+    ignored even though their argv[0] names a known agent.
+    """
     for process in processes:
-        for candidate in _candidate_names(process):
-            if candidate in AGENT_EXECUTABLES:
-                return AGENT_EXECUTABLES[candidate]
+        cmdline = process.get('cmdline') or ()
+        for candidate, arg_start in _candidate_names(process):
+            agent = AGENT_EXECUTABLES.get(candidate)
+            if agent is None:
+                continue
+            if _is_non_agent_invocation(agent, cmdline[arg_start:]):
+                continue
+            return agent
     return None
 
 

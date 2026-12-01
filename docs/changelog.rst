@@ -9,6 +9,15 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- Agents: Do not list short-lived management invocations such as
+  ``omp update``, ``opencode update``, ``claude mcp`` or version/help/completion
+  commands in the Agents sidebar as live agent sessions.
+
+- macOS: Fix config reload aborting with an ``ImportError`` for the missing
+  ``cocoa_recreate_global_menu`` binding. Reloads now update existing panes'
+  color profiles and the auto theme again instead of only the configured colors
+  used by new windows.
+
 - macOS: Add configurable Smooth, Reveal and Focus Zoom transitions with
   :opt:`window_zoom_animation`, retaining Spring as the default. Text and images
   stay at their original pixel size in every style.
