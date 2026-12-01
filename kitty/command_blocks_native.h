@@ -112,7 +112,8 @@ command_blocks_prompt_text_row(Screen *screen, int start, int output) {
         else linebuf_init_line_at(screen->main_linebuf, (index_type)row, &line);
         for (index_type x = 0; x < line.xnum; ++x) {
             const CPUCell *cell = line.cpu_cells + x;
-            if (cell->ch_is_idx || (cell->ch_or_idx && cell->ch_or_idx != ' ' && cell->ch_or_idx != '\t')) return row;
+            char_type ch = cell_first_char(cell, screen->text_cache);
+            if (ch && ch != ' ' && ch != '\t' && ch != 0xa0 && ch != 0x200b && ch != 0x200c && ch != 0x200d && ch != 0xfeff) return row;
         }
     }
     return start; // An empty editable prompt still needs its marker.
@@ -404,7 +405,7 @@ command_blocks_info(Screen *screen, int y) {
         // Use the projection, not scrolled_by: folded rows have no visual height.
         int prompt_text_row = command_blocks_prompt_text_row(screen, start, output);
         int visual = screen_command_row_to_visual(screen, prompt_text_row);
-        if (visual < 0) visual = y; // A retained prompt clipped above the viewport.
+        // An offscreen prompt must not acquire a new anchor in its visible output.
         if (visual >= (int)screen->lines) { y = next; continue; }
         KittyCommandMarker *marker;
         if (used == markers.count) {
@@ -434,7 +435,7 @@ command_blocks_info(Screen *screen, int y) {
         CGFloat marker_width = MIN(12, NSWidth(self.bounds));
         CGFloat marker_x = MAX(0, text_left - marker_width - 2);
         marker.frame = NSMakeRect(marker_x, marker_y, marker_width, MAX(0, marker_bottom - marker_y));
-        marker.hidden = NO;
+        marker.hidden = NSHeight(marker.frame) <= 0;
         y = next;
     }
     for (NSUInteger i = used; i < markers.count; ++i) markers[i].hidden = YES;

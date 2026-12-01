@@ -44,13 +44,20 @@ static int fixture_end = 13;
 static unsigned selection_calls;
 static unsigned fixture_prompt_blank_rows;
 static BOOL fixture_prompt_all_blank;
+static BOOL fixture_indexed_prompt_whitespace;
+char_type tc_first_char_at_index(const TextCache *cache, char_type index) {
+    (void)cache; (void)index; return ' ';
+}
 
 static void fixture_init_prompt_line(int row, Line *line) {
     static CPUCell cells[80];
     memset(cells, 0, sizeof(cells));
     BOOL blank = fixture_prompt_all_blank || (row >= 4 - (int)fixture_screen.search_history_added &&
         row < 4 - (int)fixture_screen.search_history_added + (int)fixture_prompt_blank_rows);
-    if (blank) cells[0].ch_or_idx = ' ';
+    if (blank) {
+        cells[0].ch_is_idx = fixture_indexed_prompt_whitespace;
+        cells[0].ch_or_idx = fixture_indexed_prompt_whitespace ? 1 : ' ';
+    }
     else cells[0].ch_or_idx = '$';
     line->cpu_cells = cells; line->xnum = 80;
 }
@@ -276,6 +283,7 @@ static void reset_fixture(KittyCommandBlocks *view) {
     memset(&fixture_screen, 0, sizeof(fixture_screen));
     memset(fixture_flags, 0, sizeof(fixture_flags));
     fixture_prompt_blank_rows = 0; fixture_prompt_all_blank = NO;
+    fixture_indexed_prompt_whitespace = NO;
     fixture_flags[1] = 2; fixture_end = 13;
     fixture_screen.lines = 16; fixture_screen.columns = 80; fixture_screen.cell_size.height = 20;
     fixture_screen.cell_size.width = 9; fixture_screen.command_blocks_enabled = true;
@@ -484,6 +492,11 @@ static void probe_geometry(KittyCommandBlocks *view) {
     [view refresh:&fixture_screen scale:1];
     require_true(NSMinY(view->markers[1].frame) == screen_command_row_to_visual(&fixture_screen, 6) * 20,
         "folded output must retain actual printed prompt alignment");
+    fixture_indexed_prompt_whitespace = YES;
+    [view refresh:&fixture_screen scale:1];
+    require_true(NSMinY(view->markers[1].frame) == screen_command_row_to_visual(&fixture_screen, 6) * 20,
+        "collapsed icon must skip cached whitespace on leading prompt lines");
+    fixture_indexed_prompt_whitespace = NO;
     fixture_flags[2] &= ~1u;
     fixture_prompt_all_blank = YES;
     require_true(command_blocks_prompt_text_row(&fixture_screen, 4, 7) == 4,
@@ -515,7 +528,8 @@ static void probe_geometry(KittyCommandBlocks *view) {
     [view activateRow:0 screen:&fixture_screen];
     require_true(NSMinY(view->selection_rect) == 8, "row zero geometry must add positive pixel offset");
     require_true(NSMinY(view->markers[1].frame) == 8, "row zero marker must align with shifted terminal row");
-    require_true([view hitTest:NSMakePoint(5, 4)] == view->markers[0], "top partial marker must retain its visible click target");
+    require_true(view->markers[0].hidden && [view hitTest:NSMakePoint(5, 4)] == nil,
+        "offscreen historical prompt icon must not be pinned above a different visible prompt");
     require_true([view hitTest:NSMakePoint(5, 12)] == view->markers[1], "partial marker must not steal row zero marker clicks");
     [view activateRow:8 screen:&fixture_screen];
     click(view, NSMakePoint(100, 12), 1, 0);
@@ -535,6 +549,16 @@ static void probe_geometry(KittyCommandBlocks *view) {
     [view refresh:&fixture_screen scale:2];
     require_true(view->cell_height == 20 && view->pixel_offset == 18 && NSHeight(view->selection_rect) == 18,
         "retina geometry scales positive pixel offset and cell height together");
+    reset_fixture(view);
+    fixture_flags[0] |= 1;
+    fixture_screen.scrolled_by = 7; fixture_screen.pixel_scroll_offset_y = 8;
+    global_state.opts.pixel_scroll = true;
+    [view refresh:&fixture_screen scale:1];
+    KittyCommandMarker *partial_prompt = nil;
+    for (KittyCommandMarker *marker in view->markers)
+        if (marker->prompt_row == -8) partial_prompt = marker;
+    require_true(partial_prompt && !partial_prompt.hidden && NSMinY(partial_prompt.frame) == 0,
+        "a genuinely partially visible collapsed prompt retains its icon, unlike pinned output markers");
 
     reset_fixture(view);
     [view activateRow:4 screen:&fixture_screen];
@@ -598,7 +622,7 @@ static void probe_settings(KittyCommandBlocks *view) {
     [view refresh:&fixture_screen scale:1];
     require_true(fixture_screen.command_blocks_enabled && !view.hidden && !view->has_selection && view->toolbar.hidden,
         "external shortcut/config re-enable must restore overlay without inventing an active block");
-    require_true(!view->markers[0].hidden, "re-enabling must restore native markers");
+    require_true(!view->markers[1].hidden, "re-enabling restores the actual visible prompt marker, not offscreen output markers");
     click(view, NSMakePoint(100, 85), 1, 0);
     require_true(view->has_selection && view->selected_start == 4, "content selection must work after settings re-enable");
     require_toolbar_contained(view);
@@ -754,7 +778,8 @@ int main(int argc, const char **argv) {
         reset_fixture(view);
         require_true(view->markers.count == 4, "markers include clipped retained command and editable live prompt");
         require_true([view hitTest:NSMakePoint(100, 65)] == nil, "terminal text must remain mouse target");
-        require_true([view hitTest:NSMakePoint(5, 5)] == view->markers[0], "clipped marker must be clickable");
+        require_true(view->markers[0].hidden && [view hitTest:NSMakePoint(5, 5)] == nil,
+            "retained output does not invent a visible prompt marker");
         probe_clicks(view);
         probe_identity(view);
         probe_geometry(view);
@@ -767,6 +792,11 @@ int main(int argc, const char **argv) {
         render(view, 760, NO, [prefix stringByAppendingString:@"-wide-dark.png"]);
         fixture_prompt_blank_rows = 2;
         render(view, 760, NO, [prefix stringByAppendingString:@"-leading-blank-prompt.png"]);
+        screen_command_block_action(&fixture_screen, view->selected_y, "fold");
+        fixture_indexed_prompt_whitespace = YES;
+        render(view, 760, NO, [prefix stringByAppendingString:@"-collapsed-leading-blank-prompt.png"]);
+        screen_command_block_action(&fixture_screen, view->selected_y, "expand");
+        fixture_indexed_prompt_whitespace = NO;
         fixture_prompt_blank_rows = 0;
         render(view, 760, YES, [prefix stringByAppendingString:@"-wide-light.png"]);
         render(view, 240, YES, [prefix stringByAppendingString:@"-narrow-light.png"]);
