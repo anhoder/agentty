@@ -108,7 +108,7 @@ no-sudo
 
 
 Command blocks on macOS
-^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^
 
 Command blocks are enabled by default on macOS. Click the marker beside a shell
 prompt to select its command block and reveal its toolbar. Collapse and expand
