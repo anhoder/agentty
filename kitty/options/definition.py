@@ -548,6 +548,19 @@ is changed it will only affect newly created windows, not existing ones.
 )
 
 opt(
+    'command_selection',
+    'yes',
+    option_type='to_bool',
+    long_text="""
+Enable inline shell command selection and folding on macOS. When disabled,
+all command markers and controls are hidden. Re-enable with Cmd+Shift+H or
+set this option to yes and reload the configuration. Requires shell integration.
+Command symbols sit immediately before the prompt with a two-point gap. While
+enabled, left padding is at least 17 points; disabling restores configured padding.
+""",
+)
+
+opt(
     'scrollbar',
     'scrolled',
     ctype='scrollbar',
@@ -4411,8 +4424,8 @@ map(
     'Toggle inline command blocks',
     'show_command_blocks cmd+shift+h show_command_blocks',
     only='macos',
-    long_text='Toggle inline shell command markers and the selected block toolbar, with folding, sharing, session bookmarks and copying.'
-    ' Requires :ref:`shell integration <shell_integration>`. Enabled by default on macOS.',
+    long_text='Toggle inline shell command markers and the selected block toolbar, with folding, information and copying.'
+    ' Requires :ref:`shell integration <shell_integration>`. See :opt:`command_selection`.',
 )
 
 map('Search scrollback', 'search_scrollback kitty_mod+/ search_scrollback')

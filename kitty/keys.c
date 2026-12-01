@@ -211,9 +211,11 @@ send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev) {
     char encoded_key[KEY_BUFFER_SIZE] = {0};
     int size = encode_glfw_key_event(ev, screen->modes.mDECCKM, screen_current_key_encoding_flags(screen), encoded_key);
     if (size == SEND_TEXT_TO_CHILD) {
+        if (*text) screen_mark_command_input(screen);
         schedule_write_to_child(window_id, 1, text, strlen(text));
         debug("sent key as text to child (window_id: %llu): %s\n", window_id, text);
     } else if (size > 0) {
+        screen_mark_command_input(screen);
         if (size == 1 && screen->modes.mHANDLE_TERMIOS_SIGNALS) {
             if (screen_send_signal_for_key(screen, *encoded_key)) return;
         }
@@ -307,6 +309,7 @@ on_key_input(const GLFWkeyevent *ev) {
             return;
         case GLFW_IME_COMMIT_TEXT:
             if (*text) {
+                screen_mark_command_input(screen);
                 schedule_write_to_child(w->id, 1, text, strlen(text));
                 debug("committed pre-edit text: %s sent to child as text.\n", text);
             } else debug("committed pre-edit text: (null)\n");

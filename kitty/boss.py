@@ -3704,6 +3704,10 @@ class Boss:
         if tab:
             tab.set_active_window(window_id)
 
+    def toggle_command_selection(self, window_id: int) -> None:
+        if window := self.window_id_map.get(window_id):
+            window.show_command_blocks()
+
     def drag_resize_start(
         self,
         edges: int,

@@ -44,6 +44,69 @@
 #include "keys.h"
 #include "vt-parser.h"
 #include "resize.h"
+#include <time.h>
+
+#define COMMAND_INFO_LIMIT 1024
+
+static void
+clear_command_info_entry(CommandBlockInfo *info) {
+    Py_CLEAR(info->command);
+    Py_CLEAR(info->cwd);
+    Py_CLEAR(info->exit_status);
+    *info = (CommandBlockInfo){0};
+}
+
+static void
+clear_command_info(Screen *self) {
+    for (size_t i = 0; i < self->command_info.count; i++) clear_command_info_entry(self->command_info.items + i);
+    self->command_info.count = self->command_info.next = 0;
+}
+
+static CommandBlockInfo *
+command_info_for_row(Screen *self, int row) {
+    const unsigned long long key = self->search_history_added + row;
+    for (size_t i = self->command_info.count; i > 0; i--) {
+        CommandBlockInfo *info = self->command_info.items + i - 1;
+        if (info->valid && info->prompt_row == key) return info;
+    }
+    return NULL;
+}
+
+static CommandBlockInfo *
+current_command_info(Screen *self) {
+    if (self->linebuf != self->main_linebuf || !self->command_info.count) return NULL;
+    CommandBlockInfo *info = self->command_info.items + (self->command_info.next + COMMAND_INFO_LIMIT - 1) % COMMAND_INFO_LIMIT;
+    const long long row = info->prompt_row >= self->search_history_added ?
+        (long long)(info->prompt_row - self->search_history_added) : -(long long)(self->search_history_added - info->prompt_row);
+    if (!info->valid || row < -(long long)self->historybuf->count || row >= self->lines) return NULL;
+    const LineAttrs *attrs = row < 0 ? historybuf_line_attrs(self->historybuf, -(row + 1)) : self->main_linebuf->line_attrs + row;
+    return attrs && attrs->prompt_kind == PROMPT_START ? info : NULL;
+}
+
+static void
+begin_command_prompt(Screen *self) {
+    if (self->linebuf != self->main_linebuf) return;
+    if (!self->command_info.items) {
+        self->command_info.items = calloc(COMMAND_INFO_LIMIT, sizeof(CommandBlockInfo));
+        if (!self->command_info.items) fatal("Failed to allocate command metadata");
+    }
+    CommandBlockInfo *old = command_info_for_row(self, self->cursor->y);
+    // Shell prompt redraws reuse a row, but never its previous command metadata.
+    if (old) clear_command_info_entry(old);
+    CommandBlockInfo *info = self->command_info.items + self->command_info.next;
+    clear_command_info_entry(info);
+    info->prompt_row = self->search_history_added + self->cursor->y;
+    info->valid = true;
+    info->cwd = Py_XNewRef(self->command_info.cwd);
+    self->command_info.next = (self->command_info.next + 1) % COMMAND_INFO_LIMIT;
+    self->command_info.count = MIN(self->command_info.count + 1, COMMAND_INFO_LIMIT);
+}
+
+void
+screen_mark_command_input(Screen *self) {
+    self->command_input_generation++;
+    self->is_dirty = true;
+}
 
 static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true};
 
@@ -244,6 +307,8 @@ static void
 do_screen_reset(Screen *self, bool is_hard_reset) {
     search_content_changed(self);
     self->command_blocks_generation++;
+    clear_command_info(self);
+    Py_CLEAR(self->command_info.cwd);
     screen_pause_rendering(self, false, 0);
     self->dnd_chunking.active = false;
     self->extra_cursors.count = 0;
@@ -489,6 +554,8 @@ last_visited_prompt_index(Screen *self, index_type top, index_type bottom, bool 
     // [top, bottom] of the main screen are scrolled by one. via_history means
     // the line scrolled off the top goes into the scrollback (up) or the line
     // scrolled in at the top comes from it (down), so the scrollback rows move too.
+    // Absolute row keys survive ordinary history scrolling, not region edits or reverse scrolling.
+    if (self->linebuf == self->main_linebuf && (!up || !via_history || top != 0 || bottom + 1 != self->lines)) clear_command_info(self);
     if (!self->last_visited_prompt.is_set || self->linebuf != self->main_linebuf) return;
     int *row = &self->last_visited_prompt.row;
     const int t = top, b = bottom;
@@ -759,7 +826,8 @@ prevent_current_prompt_from_rewrapping(Screen *self, LineBuf *prompt_copy, index
             case UNKNOWN_PROMPT_KIND: break;
             case PROMPT_START:
             case SECONDARY_PROMPT: goto found; break;
-            case OUTPUT_START: return num_of_prompt_lines;
+            case OUTPUT_START:
+            case COMMAND_END: return num_of_prompt_lines;
         }
         y--;
     }
@@ -832,6 +900,7 @@ static bool
 screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     search_content_changed(self);
     self->command_blocks_generation++;
+    clear_command_info(self);
     screen_pause_rendering(self, false, 0);
     lines = MAX(1u, lines);
     columns = MAX(1u, columns);
@@ -983,6 +1052,9 @@ dealloc(Screen *self) {
     Py_CLEAR(self->main_grman);
     Py_CLEAR(self->alt_grman);
     Py_CLEAR(self->last_reported_cwd);
+    clear_command_info(self);
+    free(self->command_info.items);
+    Py_CLEAR(self->command_info.cwd);
     PyMem_RawFree(self->write_buf);
     Py_CLEAR(self->callbacks);
     Py_CLEAR(self->test_child);
@@ -1187,16 +1259,28 @@ command_block_for_row(Screen *self, int row, int *start, int *output, int *end) 
         return true;
     }
     int s = row;
-    while (s >= first && command_attrs(self, s)->prompt_kind != PROMPT_START) s--;
-    if (s < first) return false;
-    int e = s + 1, o = -1;
-    for (; e < limit && command_attrs(self, e)->prompt_kind != PROMPT_START; e++) {
-        if (o < 0 && command_attrs(self, e)->prompt_kind == OUTPUT_START) o = e;
+    while (s >= first && command_attrs(self, s)->prompt_kind != PROMPT_START) {
+        if (command_attrs(self, s)->prompt_kind == COMMAND_END) return false;
+        s--;
     }
-    // Without a following prompt or an output marker this is the editable prompt.
-    if (e == limit && o < 0) return false;
+    if (s < first) return false;
+    int e = s + 1, o = limit;
+    for (; e < limit && command_attrs(self, e)->prompt_kind != PROMPT_START && command_attrs(self, e)->prompt_kind != COMMAND_END; e++) {
+        if (o == limit && command_attrs(self, e)->prompt_kind == OUTPUT_START) o = e;
+    }
+    if (row >= e) return false;
+    // The editable prompt ends at its last real row, not the cursor's trailing blank row.
+    if (e == limit && o == limit) {
+        Line line = {.text_cache = self->text_cache};
+        while (e > s + 1) {
+            range_line(self, e - 1, &line);
+            if (line.attrs.prompt_kind || !line_is_empty(&line)) break;
+            e--;
+        }
+        if (row >= e) return false;
+    }
     *start = s;
-    *output = o < 0 ? e : o;
+    *output = o == limit ? e : o;
     *end = e;
     self->command_bounds.start = *start;
     self->command_bounds.output = *output;
@@ -1269,14 +1353,15 @@ screen_command_row_to_visual(Screen *self, int row) {
 
 bool
 screen_command_block_at(Screen *self, int y, int *start, int *output, int *end) {
-    if (y < 0 || y >= (int)self->lines || self->paused_rendering.expires_at) return false;
+    const int first_visible_row = live_pixel_scroll_enabled(self) && self->pixel_scroll_offset_y > 0 ? -1 : 0;
+    if (y < first_visible_row || y >= (int)self->lines || self->paused_rendering.expires_at) return false;
     return command_block_for_row(self, screen_command_visual_to_row(self, y), start, output, end);
 }
 
 unsigned
 screen_command_block_flags(Screen *self, int start) {
     LineAttrs *attrs = command_attrs(self, start);
-    return attrs && attrs->prompt_kind == PROMPT_START ? attrs->command_folded | (attrs->command_bookmarked << 1) : 0;
+    return attrs && attrs->prompt_kind == PROMPT_START ? attrs->command_folded | (attrs->command_bookmarked << 1) | (attrs->command_historical << 2) : 0;
 }
 
 PyObject *
@@ -1291,7 +1376,7 @@ screen_command_block_text(Screen *self, int start, int end) {
     for (int y = start; y < end; y++) {
         range_line(self, y, &line);
         const bool wrapped = line.cpu_cells[line.xnum - 1].next_char_was_wrapped;
-        if (!unicode_in_range(&line, 0, wrapped ? line.xnum : xlimit_for_line(&line), true, false, false, true, &buf)) return PyErr_NoMemory();
+        if (!unicode_in_range(&line, 0, xlimit_for_line(&line), true, false, false, true, &buf)) return PyErr_NoMemory();
         // A row boundary belongs to its preceding segment, including input/output boundaries.
         if (!wrapped && y + 1 < content_end) {
             ensure_space_for(&buf, buf, Py_UCS4, buf.len + 1, capacity, 2048, false);
@@ -1299,6 +1384,35 @@ screen_command_block_text(Screen *self, int start, int end) {
         }
     }
     return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, buf.buf, buf.len);
+}
+
+PyObject *
+screen_command_block_info(Screen *self, int viewport_y) {
+    int start, output, end;
+    if (!screen_command_block_at(self, viewport_y, &start, &output, &end)) Py_RETURN_NONE;
+    CommandBlockInfo *info = command_attrs(self, start)->command_historical ? NULL : command_info_for_row(self, start);
+    RAII_PyObject(command, info && info->command ? Py_NewRef(info->command) : screen_command_block_text(self, start, output));
+    RAII_PyObject(text, screen_command_block_text(self, output, end));
+    if (!command || !text) return NULL;
+    Py_ssize_t bytes = 0, lines = 0, length = PyUnicode_GET_LENGTH(text);
+    if (!PyUnicode_AsUTF8AndSize(text, &bytes)) return NULL;
+    for (Py_ssize_t i = 0; i < length; i++) if (PyUnicode_ReadChar(text, i) == '\n') lines++;
+    if (length && PyUnicode_ReadChar(text, length - 1) != '\n') lines++;
+    RAII_PyObject(duration, Py_NewRef(Py_None));
+    RAII_PyObject(started_at, Py_NewRef(Py_None));
+    if (info && info->started) {
+        if (info->epoch_started_at > 0) Py_SETREF(started_at, PyFloat_FromDouble(info->epoch_started_at));
+        Py_SETREF(duration, PyFloat_FromDouble(monotonic_t_to_s_double((info->finished ? info->finished_at : monotonic()) - info->started_at)));
+        if (!duration || !started_at) return NULL;
+    }
+    const bool later_prompt = end < command_content_end(self) && command_attrs(self, end)->prompt_kind == PROMPT_START;
+    const char *state = command_attrs(self, start)->command_historical ? "unknown" :
+        (info && info->finished) || later_prompt ? "finished" : (info && info->started) || output < end ? "running" : "editing";
+    return Py_BuildValue("{s:O,s:O,s:n,s:n,s:O,s:O,s:O,s:s}",
+        "command", command, "cwd", info && info->cwd ? info->cwd : Py_None,
+        "output_bytes", bytes, "output_lines", lines,
+        "exit_status", info && info->exit_status ? info->exit_status : Py_None,
+        "duration", duration, "started_at", started_at, "state", state);
 }
 
 static void command_projection_changed(Screen *);
@@ -1338,6 +1452,7 @@ screen_command_block_action(Screen *self, int y, const char *action) {
         return true;
     }
     if (strcmp(action, "fold") == 0) {
+        if (output >= end) return false;
         attrs->command_folded = !attrs->command_folded;
         if (attrs->command_folded) self->command_projection.may_have_folds = true;
     } else if (strcmp(action, "expand") == 0) attrs->command_folded = false;
@@ -3453,7 +3568,8 @@ screen_cursor_at_a_shell_prompt(const Screen *self) {
     if (self->cursor->y >= self->lines || self->linebuf != self->main_linebuf || !screen_is_cursor_visible(self)) return -1;
     for (index_type y = self->cursor->y + 1; y-- > 0;) {
         switch (self->linebuf->line_attrs[y].prompt_kind) {
-            case OUTPUT_START: return -1;
+            case OUTPUT_START:
+            case COMMAND_END: return -1;
             case PROMPT_START:
             case SECONDARY_PROMPT: return y;
             case UNKNOWN_PROMPT_KIND: break;
@@ -3582,6 +3698,7 @@ static void
 screen_clear_scrollback(Screen *self) {
     search_content_changed(self);
     self->command_blocks_generation++;
+    clear_command_info(self);
     historybuf_clear(self->historybuf);
     reset_pixel_scroll(self, 0);
     if (self->scrolled_by != 0) {
@@ -3719,6 +3836,7 @@ screen_insert_lines(Screen *self, unsigned int count) {
         if (self->multiline_chars_used && !at_screen_bottom) nuke_multiline_chars_extending_below(self, bottom);
         screen_dirty_line_graphics(self, top, bottom, self->linebuf == self->main_linebuf);
         linebuf_insert_lines(self->linebuf, count, self->cursor->y, bottom);
+        if (self->linebuf == self->main_linebuf) clear_command_info(self);
         search_content_changed(self);
         last_visited_prompt_insert_or_delete_lines(self, self->cursor->y, bottom, count, true);
         self->is_dirty = true;
@@ -3762,6 +3880,7 @@ screen_delete_lines_impl(Screen *self, index_type start, index_type count, index
     if (self->multiline_chars_used) nuke_multiline_chars_extending_below(self, bottom);
     screen_dirty_line_graphics(self, top, bottom, self->linebuf == self->main_linebuf);
     linebuf_delete_lines(self->linebuf, count, start, bottom);
+    if (self->linebuf == self->main_linebuf) clear_command_info(self);
     search_content_changed(self);
     self->is_dirty = true;
     clear_all_selections(self);
@@ -4330,10 +4449,38 @@ mark_command_finished(Screen *self) {
         self->command_state.running = false;
         self->command_state.finished_at = monotonic();
     }
+    CommandBlockInfo *info = current_command_info(self);
+    if (info && !info->finished) {
+        info->finished = true;
+        info->finished_at = monotonic();
+    }
 }
 
 void
 shell_prompt_marking(Screen *self, char *buf) {
+    if (self->restoring_scrollback) {
+        // Snapshot marks describe text boundaries, not shell lifecycle events or metadata.
+        PromptKind pk;
+        if (strcmp(buf, "A") == 0) pk = PROMPT_START;
+        else if (strcmp(buf, "A;k=s") == 0) pk = SECONDARY_PROMPT;
+        else if (strcmp(buf, "C") == 0) pk = OUTPUT_START;
+        else if (strcmp(buf, "D") == 0) {
+            pk = COMMAND_END;
+            if (self->cursor->x) {
+                screen_carriage_return(self);
+                screen_linefeed(self);
+            }
+        } else return;
+        if (self->cursor->y < self->lines) {
+            LineAttrs *attrs = self->linebuf->line_attrs + self->cursor->y;
+            attrs->prompt_kind = pk;
+            attrs->command_folded = attrs->command_bookmarked = false;
+            attrs->command_historical = pk == PROMPT_START;
+            self->command_projection.valid = false;
+            self->search_generation++;
+        }
+        return;
+    }
     self->command_projection.valid = false;
     self->search_generation++;
     if (self->cursor->y < self->lines) {
@@ -4348,9 +4495,11 @@ shell_prompt_marking(Screen *self, char *buf) {
                 if (pk == PROMPT_START) {
                     self->linebuf->line_attrs[self->cursor->y].command_folded = false;
                     self->linebuf->line_attrs[self->cursor->y].command_bookmarked = false;
+                    self->linebuf->line_attrs[self->cursor->y].command_historical = false;
                 }
                 if (pk == PROMPT_START) {
                     mark_command_finished(self);
+                    begin_command_prompt(self);
                     CALLBACK("cmd_output_marking", "O", Py_False);
                 }
             } break;
@@ -4362,12 +4511,33 @@ shell_prompt_marking(Screen *self, char *buf) {
                 if (strstr(buf + 1, ";cmdline") == buf + 1) { cmdline = buf + 2; }
                 RAII_PyObject(c, PyUnicode_DecodeUTF8(cmdline, strlen(cmdline), "replace"));
                 if (c) {
+                    CommandBlockInfo *info = current_command_info(self);
+                    if (info && !info->started && !info->finished) {
+                        info->started = true;
+                        info->started_at = self->command_state.started_at;
+                        struct timespec now;
+                        if (clock_gettime(CLOCK_REALTIME, &now) == 0) info->epoch_started_at = now.tv_sec + now.tv_nsec / 1e9;
+                        Py_XSETREF(info->cwd, Py_XNewRef(self->command_info.cwd));
+                        if (*cmdline) {
+                            RAII_PyObject(module, PyImport_ImportModule("kitty.window"));
+                            PyObject *decoded = module ? PyObject_CallMethod(module, "decode_cmdline", "O", c) : NULL;
+                            if (decoded && PyUnicode_Check(decoded) && PyUnicode_GET_LENGTH(decoded)) info->command = decoded;
+                            else { Py_XDECREF(decoded); PyErr_Clear(); }
+                        }
+                    }
                     CALLBACK("cmd_output_marking", "OO", Py_True, c);
                 } else PyErr_Print();
             } break;
             case 'D': {
                 const char *exit_status = buf[1] == ';' ? buf + 2 : "";
                 mark_command_finished(self);
+                CommandBlockInfo *info = current_command_info(self);
+                if (info && !info->exit_status && *exit_status) {
+                    char *endptr;
+                    PyObject *status = PyLong_FromString(exit_status, &endptr, 10);
+                    if (status && !*endptr) info->exit_status = status;
+                    else { Py_XDECREF(status); PyErr_Clear(); }
+                }
                 CALLBACK("cmd_output_marking", "Os", Py_None, exit_status);
             } break;
         }
@@ -4435,9 +4605,29 @@ set_last_reported_cwd(Screen *self, const char *data, size_t sz) {
     }
 }
 
+static void
+capture_command_cwd(Screen *self, const char *data, size_t sz) {
+    if (self->linebuf != self->main_linebuf) return;
+    RAII_PyObject(url, PyUnicode_DecodeUTF8(data, sz, "replace"));
+    RAII_PyObject(module, PyImport_ImportModule("urllib.parse"));
+    RAII_PyObject(parts, url && module ? PyObject_CallMethod(module, "urlsplit", "O", url) : NULL);
+    RAII_PyObject(scheme, parts ? PyObject_GetAttrString(parts, "scheme") : NULL);
+    RAII_PyObject(path, parts ? PyObject_GetAttrString(parts, "path") : NULL);
+    Py_CLEAR(self->command_info.cwd);
+    if (scheme && path && PyUnicode_CompareWithASCIIString(scheme, "file") == 0 && PyUnicode_GET_LENGTH(path)) {
+        self->command_info.cwd = PyObject_CallMethod(module, "unquote", "O", path);
+    }
+    if (PyErr_Occurred()) PyErr_Clear();
+    CommandBlockInfo *info = current_command_info(self);
+    if (info && !info->started && !info->finished) Py_XSETREF(info->cwd, Py_XNewRef(self->command_info.cwd));
+}
+
 void
 process_cwd_notification(Screen *self, unsigned int code, const char *data, size_t sz) {
-    if (code == 7) set_last_reported_cwd(self, data, sz);
+    if (code == 7) {
+        capture_command_cwd(self, data, sz);
+        set_last_reported_cwd(self, data, sz);
+    }
     else if (code == 9) {
         // ConEmu OSC 9;9;path where path is a plain, possibly quoted, path
         if (sz > 1 && data[0] == '"' && data[sz - 1] == '"') {
@@ -5942,6 +6132,7 @@ void
 screen_update_overlay_text(Screen *self, const char *utf8_text, int preedit_cursor) {
     if (screen_is_overlay_active(self)) deactivate_overlay_line(self);
     if (!utf8_text || !utf8_text[0]) return;
+    screen_mark_command_input(self);
     PyObject *text = PyUnicode_FromString(utf8_text);
     if (!text) return;
     Py_XDECREF(self->overlay_line.overlay_text);
@@ -6269,6 +6460,7 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
     // find around
     if (direction == 0) {
         line = checked_range_line(self, y1);
+        if (line && line->attrs.prompt_kind == COMMAND_END) return false;
         if (line && line->attrs.prompt_kind == PROMPT_START) {
             found_prompt = true;
             // change direction to downwards to find command output
@@ -6294,6 +6486,10 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
                     found_prompt = true;
                     break;
                 }
+                found_next_prompt = true;
+                end = y1;
+            } else if (line && line->attrs.prompt_kind == COMMAND_END) {
+                if (direction == 0) return false;
                 found_next_prompt = true;
                 end = y1;
             } else if (line && line->attrs.prompt_kind == OUTPUT_START) {
@@ -6337,6 +6533,13 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
                 found_output = true;
                 start = y2;
                 if (!found_prompt) found_prompt = true;
+            } else if (line && line->attrs.prompt_kind == COMMAND_END) {
+                if (found_output) {
+                    found_next_prompt = true;
+                    end = y2;
+                    break;
+                }
+                if (found_prompt) break;
             }
             y2++;
         }
@@ -6406,6 +6609,7 @@ erase_last_command(Screen *self, PyObject *args UNUSED) {
     if (!found) Py_RETURN_FALSE; // nothing above the current prompt to erase
     const int start = y;
     self->command_blocks_generation++;
+    clear_command_info(self);
     // The erased region is [start, live_prompt_start). Its part in the
     // scrollback is [start, history_end) and its part on screen is
     // [screen_start, live_prompt_start). Either can be empty, the screen part
@@ -6464,6 +6668,19 @@ command_block_at(Screen *self, PyObject *value) {
     int start, output, end;
     if (!screen_command_block_at(self, y, &start, &output, &end)) Py_RETURN_NONE;
     return Py_BuildValue("iii", start, output, end);
+}
+
+static PyObject *
+command_block_info(Screen *self, PyObject *value) {
+    const long y = PyLong_AsLong(value);
+    if (PyErr_Occurred()) return NULL;
+    return screen_command_block_info(self, y);
+}
+
+static PyObject *
+mark_command_input(Screen *self, PyObject UNUSED *value) {
+    screen_mark_command_input(self);
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -7981,6 +8198,7 @@ paste_(Screen *self, PyObject *bytes, bool allow_bracketed_paste) {
         PyErr_SetString(PyExc_TypeError, "Must paste() bytes");
         return NULL;
     }
+    if (sz) screen_mark_command_input(self);
     if (allow_bracketed_paste && self->modes.mBRACKETED_PASTE) write_escape_code_to_child(self, ESC_CSI, BRACKETED_PASTE_START);
     write_to_child(self, data, sz);
     if (allow_bracketed_paste && self->modes.mBRACKETED_PASTE) write_escape_code_to_child(self, ESC_CSI, BRACKETED_PASTE_END);
@@ -8120,6 +8338,7 @@ dump_line_with_attrs(Screen *self, int y, PyObject *accum) {
         case PROMPT_START: call_string("\x1b[32mprompt \x1b[39m"); break;
         case SECONDARY_PROMPT: call_string("\x1b[32msecondary_prompt \x1b[39m"); break;
         case OUTPUT_START: call_string("\x1b[33moutput \x1b[39m"); break;
+        case COMMAND_END: call_string("\x1b[33mcommand_end \x1b[39m"); break;
     }
     if (range_line_is_continued(self, y)) call_string("continued ");
     if (line->attrs.has_dirty_text) call_string("dirty ");
@@ -8302,32 +8521,51 @@ test_parse_written_data(Screen *screen, PyObject *args) {
 
 static PyObject *
 restore_scrollback(Screen *self, PyObject *data) {
-    // Parse previously saved output as though it came from the child. Must only be called before the child is allowed to run,
-    // as the I/O thread must be the only writer to the parser buffer while the child is running.
+    // Parse previously saved, sanitized output without replaying shell lifecycle events. Must only be called before the child
+    // is allowed to run, as the I/O thread must be the only writer to the parser buffer while the child is running.
     RAII_PY_BUFFER(buf);
     if (PyObject_GetBuffer(data, &buf, PyBUF_SIMPLE) != 0) return NULL;
     const uint8_t *src = buf.buf;
     size_t remaining = buf.len;
     ParseData pd = {.now = monotonic()};
+    self->restoring_scrollback = true;
     while (remaining) {
         size_t space = 0;
         uint8_t *dest = vt_parser_create_write_buffer_if_none(self->vt_parser, &space);
         if (!dest) {
             PyErr_SetString(PyExc_RuntimeError, "Cannot restore scrollback as the child is already writing to the screen");
-            return NULL;
+            goto failed;
         }
         const size_t sz = MIN(space, remaining);
         if (sz) memcpy(dest, src, sz);
         vt_parser_commit_write(self->vt_parser, sz);
         if (!sz) {
             PyErr_SetString(PyExc_RuntimeError, "Cannot restore scrollback as there is no space in the parser buffer");
-            return NULL;
+            goto failed;
         }
         src += sz;
         remaining -= sz;
         parse_worker(self, &pd, true);
     }
+    // Older snapshots can end in a running or no-output command, without a terminal boundary. Close it before new child text.
+    for (int row = self->cursor->y; row >= -(int)self->historybuf->count; row--) {
+        const LineAttrs *attrs = command_attrs(self, row);
+        if (attrs->prompt_kind == COMMAND_END) break;
+        if (attrs->prompt_kind == PROMPT_START) {
+            if (self->cursor->x || self->linebuf->line_attrs[self->cursor->y].prompt_kind) {
+                screen_carriage_return(self);
+                screen_linefeed(self);
+            }
+            char end[] = "D";
+            shell_prompt_marking(self, end);
+            break;
+        }
+    }
+    self->restoring_scrollback = false;
     Py_RETURN_NONE;
+failed:
+    self->restoring_scrollback = false;
+    return NULL;
 }
 
 static PyObject *
@@ -8454,6 +8692,7 @@ static PyMethodDef methods[] = {
     {"has_selection", (PyCFunction)has_selection, METH_VARARGS, ""},
     MND(as_text, METH_VARARGS) MND(as_text_non_visual, METH_VARARGS) MND(as_text_for_history_buf, METH_VARARGS) MND(as_text_alternate, METH_VARARGS)
     MND(command_block_at, METH_O) MND(command_block_action, METH_VARARGS) MND(command_block_text, METH_VARARGS)
+    MND(command_block_info, METH_O) MND(mark_command_input, METH_NOARGS)
     MND(command_visual_to_row, METH_O) MND(command_row_to_visual, METH_O) MND(command_block_flags, METH_O)
     MND(command_next_bookmark, METH_O) MND(set_command_blocks_enabled, METH_O)
         MND(cmd_output, METH_VARARGS) MND(tab, METH_NOARGS) MND(backspace, METH_NOARGS) MND(linefeed, METH_NOARGS) MND(carriage_return, METH_NOARGS)
@@ -8494,6 +8733,7 @@ static PyMemberDef members[] = {
     {"callbacks", T_OBJECT_EX, offsetof(Screen, callbacks), 0, "callbacks"},
     {"command_blocks_enabled", T_BOOL, offsetof(Screen, command_blocks_enabled), READONLY, "Inline command controls enabled"},
     {"command_blocks_generation", T_ULONGLONG, offsetof(Screen, command_blocks_generation), READONLY, "Command identity reset epoch"},
+    {"command_input_generation", T_ULONGLONG, offsetof(Screen, command_input_generation), READONLY, "User input generation"},
     {"search_generation", T_ULONGLONG, offsetof(Screen, search_generation), READONLY, "Text/history mutation generation"},
     {"search_history_added", T_ULONGLONG, offsetof(Screen, search_history_added), READONLY, "Cumulative history row additions"},
     {"track_activity", T_BOOL, offsetof(Screen, track_activity), 0, "track_activity"},

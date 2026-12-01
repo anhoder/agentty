@@ -902,6 +902,8 @@ class Window:
         cell_width, cell_height = cell_size_for_window(self.os_window_id)
         opts = get_options()
         self.screen: Screen = Screen(self, 24, 80, opts.scrollback_lines, cell_width, cell_height, self.id)
+        if is_macos:
+            self.screen.set_command_blocks_enabled(opts.command_selection)
         self.screen.track_activity = bool(opts.tab_activity_symbol)
         self.session_color_schemes = SessionColorSchemes()
         if copy_colors_from is not None:
@@ -955,18 +957,19 @@ class Window:
         return pt_to_px(q, self.os_window_id)
 
     def effective_padding(self, edge: EdgeLiteral) -> int:
+        minimum = pt_to_px(17, self.os_window_id) if is_macos and edge == 'left' and self.screen.command_blocks_enabled else 0
         q = getattr(self.padding, edge)
         if q is not None:
-            return pt_to_px(q, self.os_window_id)
+            return max(minimum, pt_to_px(q, self.os_window_id))
         opts = get_options()
         tab = self.tabref()
         is_single_window = tab is not None and tab.has_single_window_visible()
         if is_single_window:
             q = getattr(opts.single_window_padding_width, edge)
             if q > -0.1:
-                return pt_to_px(q, self.os_window_id)
+                return max(minimum, pt_to_px(q, self.os_window_id))
         q = getattr(opts.window_padding_width, edge)
-        return pt_to_px(q, self.os_window_id)
+        return max(minimum, pt_to_px(q, self.os_window_id))
 
     def update_effective_padding(self) -> None:
         set_window_padding(
@@ -994,9 +997,17 @@ class Window:
         return int(val)
 
     def apply_options(self, is_active: bool) -> None:
+        if is_macos:
+            self.screen.set_command_blocks_enabled(get_options().command_selection)
         self.update_effective_padding()
         self.screen.track_activity = bool(get_options().tab_activity_symbol)
         self.screen.color_profile.reload_from_opts()
+        if is_macos:
+            from .fast_data_types import cocoa_update_command_blocks
+
+            if tab := self.tabref():
+                tab.relayout()
+            cocoa_update_command_blocks(self.os_window_id, self.id)
 
     @property
     def title(self) -> str:
@@ -1446,6 +1457,7 @@ class Window:
         if data:
             if isinstance(data, str):
                 data = data.encode('utf-8')
+            self.screen.mark_command_input()
             if get_boss().child_monitor.needs_write(self.id, data) is not True:
                 log_error(f'Failed to write to child {self.id} as it does not exist')
 
@@ -2857,13 +2869,19 @@ class Window:
                 window.screen.paste_bytes(sanitized)
                 window.send_key('enter')
 
-    @ac('sc', 'Toggle inline command blocks with selection, folding, sharing, bookmarks and copying on macOS (requires shell integration)')
+    def set_command_selection(self, enabled: bool) -> None:
+        from .fast_data_types import cocoa_update_command_blocks
+
+        self.screen.set_command_blocks_enabled(enabled)
+        self.update_effective_padding()
+        if tab := self.tabref():
+            tab.relayout()
+        cocoa_update_command_blocks(self.os_window_id, self.id)
+
+    @ac('sc', 'Toggle inline command selection, folding, information and copying on macOS (requires shell integration)')
     def show_command_blocks(self) -> None:
         if is_macos:
-            from .fast_data_types import cocoa_update_command_blocks
-
-            self.screen.set_command_blocks_enabled(not self.screen.command_blocks_enabled)
-            cocoa_update_command_blocks(self.os_window_id, self.id)
+            self.set_command_selection(not self.screen.command_blocks_enabled)
         else:
             get_boss().show_error('Command blocks', 'Inline command block controls are available on macOS only.')
 

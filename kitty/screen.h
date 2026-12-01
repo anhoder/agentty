@@ -130,6 +130,14 @@ typedef struct {
 
 
 typedef struct {
+    unsigned long long prompt_row;
+    PyObject *command, *cwd, *exit_status;
+    monotonic_t started_at, finished_at;
+    double epoch_started_at;
+    bool valid, started, finished;
+} CommandBlockInfo;
+
+typedef struct {
     PyObject_HEAD
 
         unsigned int columns,
@@ -147,6 +155,12 @@ typedef struct {
     unsigned long long search_generation, search_history_added;
     bool command_blocks_enabled;
     unsigned long long command_blocks_generation;
+    unsigned long long command_input_generation;
+    struct {
+        CommandBlockInfo *items;
+        size_t count, next;
+        PyObject *cwd;
+    } command_info;
     struct {
         int *rows;
         LineBuf *blank_line;
@@ -192,6 +206,7 @@ typedef struct {
         monotonic_t started_at, finished_at;
         bool running;
     } command_state;
+    bool restoring_scrollback;
     struct {
         monotonic_t entered_at, exited_at;
     } alternate_screen;
@@ -411,6 +426,8 @@ bool screen_command_block_at(Screen *, int viewport_y, int *start, int *output_s
 bool screen_command_block_action(Screen *, int viewport_y, const char *action);
 unsigned screen_command_block_flags(Screen *, int start);
 PyObject *screen_command_block_text(Screen *, int start, int end);
+PyObject *screen_command_block_info(Screen *, int viewport_y);
+void screen_mark_command_input(Screen *);
 int screen_command_visual_to_row(Screen *, int viewport_y);
 int screen_command_row_to_visual(Screen *, int raw_row);
 bool screen_command_next_bookmark(Screen *, int direction);

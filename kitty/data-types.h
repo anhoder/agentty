@@ -257,7 +257,7 @@ typedef struct {
     uint32_t left, top, right, bottom;
 } Region;
 
-typedef enum { UNKNOWN_PROMPT_KIND = 0, PROMPT_START = 1, SECONDARY_PROMPT = 2, OUTPUT_START = 3 } PromptKind;
+typedef enum { UNKNOWN_PROMPT_KIND = 0, PROMPT_START = 1, SECONDARY_PROMPT = 2, OUTPUT_START = 3, COMMAND_END = 4 } PromptKind;
 typedef struct {
     int x;
 } *HYPERLINK_POOL_HANDLE;

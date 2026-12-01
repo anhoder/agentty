@@ -920,6 +920,9 @@ class Parser:
     def command_on_bell(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['command_on_bell'] = to_cmdline(val)
 
+    def command_selection(self, val: str, ans: dict[str, typing.Any]) -> None:
+        ans['command_selection'] = to_bool(val)
+
     def confirm_os_window_close(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['confirm_os_window_close'] = confirm_close(val)
 

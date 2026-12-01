@@ -341,6 +341,7 @@ option_names = (
     'color254',
     'color255',
     'command_on_bell',
+    'command_selection',
     'confirm_os_window_close',
     'copy_on_select',
     'cursor',
@@ -591,6 +592,7 @@ class Options:
     close_on_child_death: bool = False
     collapse_window_margins: bool = False
     command_on_bell: list[str] = ['none']
+    command_selection: bool = True
     confirm_os_window_close: tuple[int, bool] = (-1, False)
     copy_on_select: str = ''
     cursor: kitty.fast_data_types.Color | None = Color(204, 204, 204)

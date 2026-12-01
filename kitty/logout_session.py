@@ -372,23 +372,22 @@ def scrollback_for_restore(screen: Screen) -> bytes:
     text = ''.join(history).replace('\r', '') + '\x1b[m' + ''.join(screen_lines)
     lines = text.split('\n')
     pat = kitty_ansi_sanitizer_pat()
-    while lines and not pat.sub('', lines[-1]).strip():
+    while lines and not pat.sub('', lines[-1]).strip() and '\x1b]133;D' not in lines[-1]:
         lines.pop()
     return '\r\n'.join(lines).encode()
 
 
 @run_once
 def restored_output_sanitizer_pat() -> 're.Pattern[str]':
-    allowed = r'\x1b\[[0-9:;]*m|\x1b\](?:8|66);[^\x07\x1b]*(?:\x07|\x1b\\)'
+    allowed = r'\x1b\[[0-9:;]*m|\x1b\](?:8|66);[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\]133;(?:A(?:;k=s)?|C|D)(?:\x07|\x1b\\)'
     escape_code = r'\x1b(?:\[[0-?]*[ -/]*[@-~]?|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|.?)'
     controls = r'[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f]'
     return re.compile(f'({allowed})|{escape_code}|{controls}', re.DOTALL)
 
 
 def sanitize_restored_output(text: str) -> str:
-    # Restored output is parsed as though it came from the child, so allow only the escape codes kitty uses for formatting text:
-    # SGR, hyperlinks (OSC 8) and text sizing (OSC 66). Shell integration marks (OSC 133) are removed as well, so that the
-    # restored output is not treated as the output of commands run in the window.
+    # Keep formatting and canonical shell boundary marks only, never shell metadata or executable terminal controls.
+    # Screen.restore_scrollback() interprets these marks without invoking shell lifecycle callbacks.
     return restored_output_sanitizer_pat().sub(lambda m: m.group(1) or '', text)
 
 
@@ -608,7 +607,7 @@ def load_snapshot(path: str, opts: Options, key_store: KeyStore | None, *, migra
         saved_at = read_snapshot(path, key).saved_at
         sessions = tuple(parse_session(raw, opts))
         # Reset the SGR state left by the restored history so the marker always uses the default colors, reversed.
-        marker = '\r\n\r\n\r\n\x1b[0;7m ' + _('Restored from {}').format(time.strftime('%c', time.localtime(saved_at))) + ' \x1b[m\r\n' + '-' * 60 + '\r\n\r\n\r\n'
+        marker = '\r\n\x1b]133;D\x1b\\\r\n\r\n\x1b[0;7m ' + _('Restored from {}').format(time.strftime('%c', time.localtime(saved_at))) + ' \x1b[m\r\n' + '-' * 60 + '\r\n\r\n\r\n'
         windows = {str(window.serialized_id): window for session in sessions for tab in session.tabs for window in tab.windows}
         with os.scandir(os.path.join(path, SCROLLBACK_DIR)) as entries:
             for entry in entries:

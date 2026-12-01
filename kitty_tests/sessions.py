@@ -415,12 +415,12 @@ class TestSessions(BaseTest):
         # A running command is restored with all its output
         self.ae(restored_lines(prompt + b'$ tail -f log\r\n' + output + b'a\r\nb'), ['$ tail -f log', 'a', 'b'])
 
-        # Shell integration marks are not restored, so restored output is not treated as the output of a command
+        # Canonical shell boundaries survive sanitization, without replaying shell command events.
         src = self.create_screen(cols=20, lines=6, scrollback=50)
         parse_bytes(src, prompt + b'$ ls\r\n' + output + b'a\r\n' + prompt + b'$ ')
         data = scrollback_for_restore(src)
         self.assertIn(b'\x1b]133;C', data)
-        self.assertNotIn('\x1b]133;', sanitize_restored_output(data.decode()))
+        self.assertIn('\x1b]133;C', sanitize_restored_output(data.decode()))
 
         # Output larger than the parser buffer
         big = self.create_screen(cols=80, lines=4, scrollback=20)
@@ -429,9 +429,152 @@ class TestSessions(BaseTest):
 
         # Restoring scrollback while the child is writing to the screen raises instead of crashing
         s = self.create_screen()
-        s.test_create_write_buffer()
+        held_buffer = s.test_create_write_buffer()
         with self.assertRaises(RuntimeError):
             s.restore_scrollback(b'x')
+        # Failure must leave the restore-only parser mode, so subsequent real shell events still work normally.
+        s.test_commit_write_buffer(b'', held_buffer)
+        s.test_parse_written_data()
+        with patch.object(s.callbacks, 'cmd_output_marking') as marking:
+            parse_bytes(s, b'\x1b]133;A\a$ live')
+        marking.assert_called_once_with(False)
+
+    def test_restored_command_selection_in_history(self) -> None:
+        from kitty.logout_session import sanitize_restored_output, scrollback_for_restore
+
+        src = self.create_screen(cols=20, lines=20, scrollback=40)
+        output = ''.join(f'row {i}\r\n' for i in range(8))
+        parse_bytes(src, ('\x1b]133;A\a$ history\r\n\x1b]133;C\a' + output + '\x1b]133;A\a$ live').encode())
+        s = self.create_screen(cols=15, lines=3, scrollback=40)
+        s.set_command_blocks_enabled(True)
+        s.restore_scrollback(sanitize_restored_output(scrollback_for_restore(src).decode()).encode())
+        s.scroll_to_absolute(s.historybuf.count)
+        start, out, end = s.command_block_at(0)
+        self.assertLess(start, 0)
+        self.ae(s.command_block_text(out, end), output.replace('\r\n', '\n'))
+        self.assertTrue(s.command_block_action(0, 'select'))
+        self.ae(''.join(s.text_for_selection()).rstrip('\n'), '$ history\n' + output.replace('\r\n', '\n').rstrip('\n'))
+        self.assertTrue(s.command_block_action(0, 'fold'))
+        self.ae(s.command_block_flags(start), 5)
+
+    def test_restored_command_selection_reflow_and_resave(self) -> None:
+        from kitty.logout_session import ProcessState, load_snapshot, save_snapshot, scrollback_for_restore
+
+        command = '$ 界界abcdefgh\n> next\n'
+        output = 'e\u0301😀界abcdefgh\ntail\n'
+        src = self.create_screen(cols=8, lines=60, scrollback=100)
+        parse_bytes(src, (
+            '\x1b]7;file://localhost/not-restored\a\x1b]133;A\a$ 界界abcdefgh\r\n'
+            '\x1b]133;A;k=s\a> next\r\n\x1b]133;C;cmdline_url=echo%20hidden\a'
+            + output.replace('\n', '\r\n') + '\x1b]133;D;23\a\x1b]133;A\a$ live'
+        ).encode())
+        data = scrollback_for_restore(src)
+        self.assertNotIn(b'$ live', data)
+        session = shlex.join(['launch', unserialize_launch_flag + json.dumps({'id': 7})])
+        for width in (13, 7):
+            with self.subTest(width=width), TemporaryDirectory() as tdir:
+                path = save_snapshot(tdir, 10, session, {7: data}, ProcessState((), tdir, {}, 0), None)
+                (saved,) = load_snapshot(path, self.set_options(), None)
+                s = self.create_screen(cols=width, lines=60, scrollback=100)
+                s.set_command_blocks_enabled(True)
+                with patch.object(s.callbacks, 'cmd_output_marking') as marking:
+                    s.restore_scrollback(saved.tabs[0].windows[0].restored_scrollback)
+                marking.assert_not_called()
+                self.ae((s.command_running, s.command_started_at, s.command_finished_at), (False, 0, 0))
+                self.ae(s.callbacks.notifications, [])
+                self.ae(s.callbacks.cwd_changes, [])
+                for cols in (width, 10):
+                    if cols != width:
+                        s.resize(60, cols)
+                    start, out, end = s.command_block_at(0)
+                    self.ae(s.command_block_text(start, out), command)
+                    self.ae(s.command_block_text(out, end), output)
+                    self.ae(s.command_block_flags(start), 4)
+                    info = s.command_block_info(0)
+                    self.ae(info['command'], command)
+                    self.ae(info['state'], 'unknown')
+                    for field in ('cwd', 'exit_status', 'duration', 'started_at'):
+                        self.assertIsNone(info[field])
+                    self.assertTrue(s.command_block_action(0, 'select'))
+                    self.ae(''.join(s.text_for_selection()).rstrip('\n'), (command + output).rstrip('\n'))
+                    for y in range(end, s.lines):
+                        self.assertIsNone(s.command_block_at(y))
+                    self.assertTrue(s.command_block_action(0, 'fold'))
+                    self.ae(s.command_block_text(start, end), command + output)
+                    self.assertIn('Restored', ''.join(str(s.visual_line(y)) for y in range(s.lines)))
+                    self.assertTrue(s.command_block_action(s.command_row_to_visual(start), 'expand'))
+                # The terminal boundary survives serialization even with no live shell prompt yet.
+                data = scrollback_for_restore(s)
+                self.assertIn(b'\x1b]133;D', data)
+                parse_bytes(s, b'shell preamble\r\n\x1b]133;A\a$ fresh\r\n\x1b]133;C\anew output\r\n')
+                self.ae(s.command_block_text(start, end), command + output)
+                preamble_row = next(y for y in range(s.lines) if str(s.line(y)).startswith('shell prea'))
+                self.assertIsNone(s.command_block_at(preamble_row))
+                live_row = next(y for y in range(s.lines) if str(s.line(y)).startswith('$ fresh'))
+                self.ae(s.command_block_flags(live_row), 0)
+                self.ae(s.command_block_info(live_row)['state'], 'running')
+                self.assertGreater(s.command_block_info(live_row)['started_at'], 0)
+
+    def test_restored_final_command_and_legacy_boundaries(self) -> None:
+        from kitty.logout_session import sanitize_restored_output, scrollback_for_restore
+
+        for suffix, expected in (
+            ('\x1b]133;C\apartial 界😀', '$ command\npartial 界😀\n'),
+            ('\x1b]133;C\a', '$ command\n'),
+            ('\x1b]133;A\a$ live', '$ command\n'),
+        ):
+            with self.subTest(suffix=suffix):
+                src = self.create_screen(cols=20, lines=20, scrollback=40)
+                parse_bytes(src, ('\x1b]133;A\a$ command\r\n' + suffix).encode())
+                data = sanitize_restored_output(scrollback_for_restore(src).decode()).encode()
+                s = self.create_screen(cols=11, lines=20, scrollback=40)
+                s.set_command_blocks_enabled(True)
+                with patch.object(s.callbacks, 'cmd_output_marking') as marking:
+                    s.restore_scrollback(data)
+                marking.assert_not_called()
+                start, out, end = s.command_block_at(0)
+                self.assertTrue(s.command_block_action(0, 'select'))
+                self.ae(''.join(s.text_for_selection()).rstrip('\n'), expected.rstrip('\n'))
+                if out < end:
+                    self.assertTrue(s.command_block_action(0, 'fold'))
+                    self.assertTrue(s.command_block_action(s.command_row_to_visual(start), 'expand'))
+                else:
+                    self.assertFalse(s.command_block_action(0, 'fold'))
+                self.ae(s.command_block_text(start, end), expected)
+                self.ae(s.command_block_info(0)['state'], 'unknown')
+                self.assertIsNone(s.command_block_at(end))
+                self.ae(s.cursor_prompt_line(), -1)
+                # A boundary-only final row must not disappear in a second save.
+                again = self.create_screen(cols=30, lines=20, scrollback=40)
+                again.set_command_blocks_enabled(True)
+                again.restore_scrollback(sanitize_restored_output(scrollback_for_restore(s).decode()).encode())
+                a, _, b = again.command_block_at(0)
+                self.ae(again.command_block_text(a, b), expected)
+                parse_bytes(s, b'preamble\r\n\x1b]133;A\a$ new')
+                self.assertIsNone(s.command_block_at(end))
+                self.ae(s.command_block_text(start, end), expected)
+
+        # Old snapshots without marks remain ordinary text: never infer commands from prompt-like contents.
+        s = self.create_screen(cols=40, lines=20)
+        s.set_command_blocks_enabled(True)
+        with patch.object(s.callbacks, 'cmd_output_marking') as marking:
+            s.restore_scrollback(b'$ looks like a command\r\noutput')
+        marking.assert_not_called()
+        for y in range(s.lines):
+            self.assertIsNone(s.command_block_at(y))
+            self.assertFalse(s.command_block_action(y, 'select'))
+            self.assertFalse(s.command_block_action(y, 'fold'))
+        parse_bytes(s, b'\r\n\x1b]133;A\a$ actual')
+        self.ae(s.command_block_info(2)['state'], 'editing')
+
+        # Even when passed directly, noncanonical shell metadata must never execute the shell lifecycle restore path.
+        s = self.create_screen(cols=40, lines=20)
+        s.set_command_blocks_enabled(True)
+        with patch.object(s.callbacks, 'cmd_output_marking') as marking:
+            s.restore_scrollback(b'\x1b]133;A;click_events=2\a$ unsafe\r\n\x1b]133;C;cmdline_url=x\aoutput\x1b]133;D;23\a')
+        marking.assert_not_called()
+        self.ae((s.command_running, s.command_started_at, s.command_finished_at), (False, 0, 0))
+        self.assertIsNone(s.command_block_at(0))
 
     def test_restored_marker_uses_default_colors(self) -> None:
         from kitty.logout_session import ProcessState, load_snapshot, save_snapshot
@@ -455,9 +598,18 @@ class TestSessions(BaseTest):
         sgr, link, link_end, sized = '\x1b[1;38:2:1:2:3m', '\x1b]8;id=1;https://x.org\x1b\\', '\x1b]8;;\x07', '\x1b]66;s=2;big\x1b\\'
         text = f'{sgr}bold\x1b[m {link}link{link_end} {sized}\ttab\r\n'
         self.ae(s(text), text)
+        for mark in ('A', 'A;k=s', 'C', 'D'):
+            for terminator in ('\x07', '\x1b\\'):
+                canonical = f'\x1b]133;{mark}{terminator}'
+                self.ae(s(f'a{canonical}b'), f'a{canonical}b')
         for unsafe, expected in (
             ('\x1b]52;c;aGVsbG8=\x07', 'ab'),
-            ('\x1b]133;A\x1b\\', 'ab'),
+            ('\x1b]133;A;redraw=0;click_events=2\x1b\\', 'ab'),
+            ('\x1b]133;A;k=s;extra=value\x07', 'ab'),
+            ('\x1b]133;C;cmdline_url=unsafe\x07', 'ab'),
+            ('\x1b]133;D;23\x07', 'ab'),
+            ('\x1b]133;B\x07', 'ab'),
+            ('\x1b]133;A', 'a'),
             ('\x1b]99;;notification\x1b\\', 'ab'),
             ('\x1bP@kitty-cmd{"cmd":"ls"}\x1b\\', 'ab'),
             ('\x1b_Gf=100;AAAA\x1b\\', 'ab'),

@@ -98,7 +98,8 @@ init_src_line(Rewrap *r) {
 #define clear_src_command_attrs() \
     r->src.line.attrs.prompt_kind = UNKNOWN_PROMPT_KIND; \
     r->src.line.attrs.command_folded = false; \
-    r->src.line.attrs.command_bookmarked = false;
+    r->src.line.attrs.command_bookmarked = false; \
+    r->src.line.attrs.command_historical = false;
 #define set_dest_line_attrs(dest_y) \
     r->dest.lb->line_attrs[dest_y] = r->src.line.attrs; \
     clear_src_command_attrs();

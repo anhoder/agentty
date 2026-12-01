@@ -110,23 +110,44 @@ no-sudo
 Command blocks on macOS
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Command blocks are enabled by default on macOS. Click the marker beside a shell
-prompt to select its command block and reveal its toolbar. Collapse and expand
-output without deleting it, inspect block information, share through the macOS
-share menu, bookmark blocks, or copy prompt/input, output or both. Bookmarks live
-with retained commands in the pane's current session, not in persistent shell
-history. The toolbar also provides navigation between bookmarks.
+Command blocks are enabled by default on macOS. Click a command's prompt, output,
+or left-hand marker to focus its block and reveal its toolbar. The current input
+prompt can be focused in the same way. Click the focused block again, or begin
+typing or pasting, to leave command selection. The focused block stays clear
+while surrounding content is dimmed. Clicking a block does not select its text;
+drag to select text or double-click to select a word as usual.
 
-Press :kbd:`Cmd+Shift+H` (:ac:`show_command_blocks`) to hide or show inline command
-controls. Commands continue running and receiving output while folded. Folding
-changes the visible terminal rows, not the underlying text. Normal terminal
-selection and clipboard shortcuts remain available.
+Command symbols appear on the same line immediately before the first printed
+prompt row, skipping any leading blank lines, with a two-point gap. Left padding
+is at least 17 points; larger configured padding is preserved and disabling restores it.
+
+Use the toolbar to collapse or expand output, inspect command information, or
+copy prompt/input, output or both. A distinct left-hand marker identifies folded
+output. Information includes the retained command, directory, output size and
+line count, and recorded exit status and timing when supplied by shell integration.
+Unknown historical values are shown as not recorded.
+
+The settings menu contains a single :guilabel:`Command selection` toggle. Disabling
+it hides all command markers and controls, including the settings button. Re-enable
+with :kbd:`Cmd+Shift+H` (:ac:`show_command_blocks`), or set :opt:`command_selection`
+to :code:`yes` and reload the configuration. Set it to :code:`no` to disable by default.
+Commands continue running and receiving output while folded. Folding changes the
+visible terminal rows, not the underlying text. Normal terminal selection and
+clipboard shortcuts remain available.
 
 Command boundaries require shell integration prompt marks. Copied input includes
 the shell prompt, rather than guessing where an arbitrary prompt ends. Commands
 with no output are retained when followed by another prompt. Output whose prompt
 has already left the scrollback is not attributed to a later command. Alternate
 screen and mouse-tracking applications retain their normal interaction.
+
+Command boundaries retained in a saved session's scrollback remain selectable and
+foldable after restoration. Restored commands are historical text, not commands
+executed again: restoring them does not send command notifications or recreate
+missing directory, exit-status or timing information. The restoration separator
+and the new shell's startup output are outside the historical command blocks.
+History saved without shell integration boundaries remains ordinary selectable
+text; command boundaries are not guessed from prompt appearance.
 
 More ways to browse command output
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

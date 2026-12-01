@@ -627,6 +627,7 @@ line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type stop_
             case PROMPT_START: write_mark_to_ansi_buf(s, "A"); break;
             case SECONDARY_PROMPT: write_mark_to_ansi_buf(s, "A;k=s"); break;
             case OUTPUT_START: write_mark_to_ansi_buf(s, "C"); break;
+            case COMMAND_END: write_mark_to_ansi_buf(s, "D"); break;
         }
     }
     if (s->limit <= start_at) {
