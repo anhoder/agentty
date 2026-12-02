@@ -1111,7 +1111,6 @@ if is_macos:
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=9, key=104), definition='show_command_blocks'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=103), definition='search_next'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=9, key=103), definition='search_previous'))
-    defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57344), definition='end_scrollback_search'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=102), options=KeyMapOptions(when_focus_on='', new_mode='', mode='', on_unknown='beep', on_action='keep', timeout=None, allow_fallback=(KeyFallbackType.shifted, KeyFallbackType.alternate)), definition='search_scrollback'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=57345), definition='new_window'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=110), options=KeyMapOptions(when_focus_on='', new_mode='', mode='', on_unknown='beep', on_action='keep', timeout=None, allow_fallback=(KeyFallbackType.shifted, KeyFallbackType.alternate)), definition='new_os_window'))

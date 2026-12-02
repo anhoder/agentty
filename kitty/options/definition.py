@@ -4431,7 +4431,6 @@ map(
 map('Search scrollback', 'search_scrollback kitty_mod+/ search_scrollback')
 map('Next scrollback search match', 'search_next cmd+g search_next', only='macos')
 map('Previous scrollback search match', 'search_previous cmd+shift+g search_previous', only='macos')
-map('End scrollback search', 'end_scrollback_search cmd+escape end_scrollback_search', only='macos')
 map('Search scrollback', 'search_scrollback --allow-fallback=shifted,ascii cmd+f search_scrollback', only='macos')
 
 
