@@ -20,8 +20,9 @@ class TestPaneAnimationCadence(BaseTest):
         from kitty.fast_data_types import set_options
         from kitty.options.types import defaults
 
+        self.ae(defaults.window_zoom_animation, 'spring')
         try:
-            for style in ('spring', 'smooth', 'reveal', 'focus'):
+            for style in ('spring', 'smooth', 'reveal', 'focus', 'slide', 'cascade', 'elastic'):
                 with self.subTest(style=style):
                     errors = []
                     opts = load_config(overrides=(f'window_zoom_animation {style}',), accumulate_bad_lines=errors)
@@ -70,10 +71,21 @@ static double monotonic_t_to_s_double(double t) {return t;}
 static PaneAnimationRect pane_animation_rect(const Window *w) {return w->rect;}
 static void fatal(const char *message) {fprintf(stderr, "%s\n", message); exit(1);}
 static void require(bool ok, const char *message) {if (!ok) fatal(message);}
+static PaneAnimationFrame *find_frame(PaneAnimation *a, uint64_t id) {
+    for (size_t i = 0; i < a->count; i++) if (a->frames[i].id == id) return a->frames + i;
+    fatal("missing pane animation frame"); return NULL;
+}
+static bool outside(PaneAnimationRect r, int width, int height) {
+    return r.x + r.width <= 0 || r.y + r.height <= 0 || r.x >= width || r.y >= height;
+}
+static void same_rect(PaneAnimationRect a, PaneAnimationRect b, const char *message) {
+    require(fabs(a.x - b.x) < 1e-8 && fabs(a.y - b.y) < 1e-8 &&
+            fabs(a.width - b.width) < 1e-8 && fabs(a.height - b.height) < 1e-8, message);
+}
 '''
         scenario = r'''
 int main(void) {
-    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_FOCUS; style++) {
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_ELASTIC; style++) {
         Window windows[] = {{1, true, {(void *)1}, {0,0,80,100}}, {2, true, {(void *)1}, {80,0,80,100}}};
         Tab tab = {.id=1, .num_windows=2, .windows=windows, .layout_name="splits"};
         OSWindow w = {.tabs=&tab, .viewport_width=160, .viewport_height=100};
@@ -83,7 +95,8 @@ int main(void) {
         strcpy(tab.layout_name, "stack"); windows[1].visible = false; windows[0].rect.width = 160;
         cocoa_prepare_pane_animation(&w, 2);
         require(w.pane_animation.active && w.pane_animation.style == style, "Zoom ignored configured style");
-        require(w.pane_animation.capture_previous == (style == PANE_ANIMATION_FOCUS), "incorrect snapshot request");
+        require(w.pane_animation.capture_previous == (style == PANE_ANIMATION_FOCUS || style == PANE_ANIMATION_SLIDE ||
+                style == PANE_ANIMATION_CASCADE), "incorrect snapshot request");
         PaneAnimationRect mid = pane_animation_sample(w.pane_animation.frames, .04, .35);
         strcpy(tab.layout_name, "splits"); windows[1].visible = true; windows[0].rect.width = 80;
         cocoa_prepare_pane_animation(&w, 2.04);
@@ -105,6 +118,263 @@ int main(void) {
         reduce_motion = false; options.window_jelly_enabled = true; options.window_jelly_duration = .35;
         free(w.pane_animation.frames); free(w.pane_animation.next_frames);
     }
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_ELASTIC; style++)
+    for (unsigned selected = 0; selected < 2; selected++) {
+        Window windows[] = {{1, true, {(void *)1}, {0,0,80,100}}, {2, true, {(void *)1}, {80,0,80,100}}};
+        Tab tab = {.id=1, .active_window=selected, .num_windows=2, .windows=windows, .layout_name="splits"};
+        OSWindow w = {.tabs=&tab, .viewport_width=160, .viewport_height=100};
+        options.window_zoom_animation = style;
+        cocoa_prepare_pane_animation(&w, 1);
+        strcpy(tab.layout_name, "stack");
+        windows[1 - selected].visible = false;
+        windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 2);
+        require(w.pane_animation.foreground_id == windows[selected].id, "Zoom did not start in front");
+        cocoa_prepare_pane_animation(&w, 3);
+        require(w.pane_animation.zoomed_id == windows[selected].id, "settled Zoom lost its owner");
+        // Exit can coincide with a focus change. The pane that was zoomed,
+        // not the newly focused sibling, must cover every overlapping frame.
+        strcpy(tab.layout_name, "splits");
+        windows[0].visible = windows[1].visible = true;
+        windows[0].rect = (PaneAnimationRect){0,0,80,100};
+        windows[1].rect = (PaneAnimationRect){80,0,80,100};
+        tab.active_window = 1 - selected;
+        cocoa_prepare_pane_animation(&w, 4);
+        require(w.pane_animation.foreground_id == windows[selected].id, "exit raised the focused sibling over Zoom");
+        windows[selected].rect.width -= 5;
+        cocoa_prepare_pane_animation(&w, 4.04);
+        require(w.pane_animation.foreground_id == windows[selected].id, "retargeting lowered the exiting Zoom pane");
+        cocoa_prepare_pane_animation(&w, 5);
+        require(!w.pane_animation.active && !w.pane_animation.zoomed_id, "exit retained Zoom ownership");
+        windows[selected].rect.width -= 5;
+        cocoa_prepare_pane_animation(&w, 6);
+        require(w.pane_animation.foreground_id == windows[1 - selected].id, "ordinary layout retained old Zoom owner");
+        // Changing the selected pane while zoomed must hand ownership over.
+        strcpy(tab.layout_name, "stack");
+        windows[selected].visible = false;
+        windows[1 - selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 7);
+        tab.active_window = selected;
+        windows[selected].visible = true; windows[1 - selected].visible = false;
+        windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 7.04);
+        require(w.pane_animation.foreground_id == windows[selected].id, "switching Zoom panes retained hidden owner");
+        strcpy(tab.layout_name, "splits"); windows[1 - selected].visible = true;
+        cocoa_prepare_pane_animation(&w, 7.08);
+        windows[selected].visible = false; tab.active_window = 1 - selected;
+        cocoa_prepare_pane_animation(&w, 7.12);
+        require(w.pane_animation.foreground_id == windows[1 - selected].id, "removed Zoom pane retained stacking");
+        tab.id = 2;
+        cocoa_prepare_pane_animation(&w, 7.16);
+        require(!w.pane_animation.active && !w.pane_animation.zoomed_id, "tab switch retained Zoom ownership");
+        free(w.pane_animation.frames); free(w.pane_animation.next_frames);
+    }
+    // Four panes exercise distance-based staggering and foreground positions
+    // at either end and in the middle, rather than only a two-pane ordering.
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_ELASTIC; style++)
+    for (unsigned selected = 0; selected < 4; selected++) {
+        Window windows[4];
+        for (unsigned i = 0; i < 4; i++)
+            windows[i] = (Window){i + 1, true, {(void *)1}, {40. * i,0,40,100}};
+        Tab tab = {.id=1, .active_window=selected, .num_windows=4, .windows=windows, .layout_name="splits"};
+        OSWindow w = {.tabs=&tab, .viewport_width=160, .viewport_height=100};
+        options.window_zoom_animation = style;
+        cocoa_prepare_pane_animation(&w, 1);
+        strcpy(tab.layout_name, "stack");
+        for (unsigned i = 0; i < 4; i++) windows[i].visible = i == selected;
+        windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 2);
+        PaneAnimation *a = &w.pane_animation;
+        bool outgoing = style == PANE_ANIMATION_SLIDE || style == PANE_ANIMATION_CASCADE;
+        require(a->live_count == 1 && a->count == (outgoing ? 4 : 1), "incorrect outgoing ghost count");
+        for (size_t i = 0; i < a->count; i++) {
+            PaneAnimationFrame *f = a->frames + i;
+            require(f->retiring == (i >= a->live_count), "ghost precedes live content");
+            same_rect(pane_animation_sample(f, 0, .35), f->from, "inexact entering start");
+            same_rect(pane_animation_sample(f, .35, .35), f->target, "inexact entering endpoint");
+            if (f->retiring) {
+                same_rect(f->source, (PaneAnimationRect){40. * (f->id - 1),0,40,100}, "ghost lost snapshot source");
+                require(outside(f->target, 160, 100), "outgoing sibling did not leave canvas");
+                if (style == PANE_ANIMATION_CASCADE) {
+                    require(f->fade && pane_animation_alpha(f, 0, .35) == 1 &&
+                            pane_animation_alpha(f, .35, .35) == 0, "outgoing cascade did not fade completely");
+                }
+            }
+        }
+        if (style == PANE_ANIMATION_CASCADE) {
+            for (size_t i = 1; i < a->count; i++) for (size_t j = 1; j < a->count; j++) {
+                PaneAnimationFrame *f = a->frames + i, *g = a->frames + j;
+                double fd = fabs((double)f->id - windows[selected].id), gd = fabs((double)g->id - windows[selected].id);
+                require(f->delay >= 0 && f->delay <= .24, "cascade delay exceeds its bound");
+                if (fd < gd) require(f->delay < g->delay, "cascade does not follow distance order");
+            }
+        }
+        if (outgoing) {
+            PaneAnimationRect before[4], sources[4]; double alpha[4];
+            for (size_t i = 0; i < a->count; i++) {
+                before[i] = pane_animation_sample(a->frames + i, .02, .35);
+                sources[i] = a->frames[i].source;
+                alpha[i] = pane_animation_alpha(a->frames + i, .02, .35);
+            }
+            a->capture_previous = false; // The compositor consumed the request.
+            windows[selected].rect.width -= 1;
+            cocoa_prepare_pane_animation(&w, 2.02);
+            require(!a->capture_previous, "ghost-only retarget recaptured its snapshot");
+            for (size_t i = 0; i < a->count; i++) {
+                same_rect(pane_animation_sample(a->frames + i, 0, .35), before[i], "ghost retarget jumped geometry");
+                require(fabs(pane_animation_alpha(a->frames + i, 0, .35) - alpha[i]) < 1e-8,
+                        "ghost retarget jumped opacity");
+                if (a->frames[i].retiring) same_rect(a->frames[i].source, sources[i], "ghost retarget changed source");
+            }
+        }
+        // Reversing before completion must reuse both live and disappearing
+        // sibling presentations, including their partially faded opacity.
+        PaneAnimationRect before[4]; double alpha[4]; bool existed[4];
+        for (unsigned i = 0; i < 4; i++) {
+            existed[i] = outgoing || i == selected;
+            if (existed[i]) {
+                PaneAnimationFrame *f = find_frame(a, windows[i].id);
+                before[i] = pane_animation_sample(f, outgoing ? .02 : .04, .35);
+                alpha[i] = pane_animation_alpha(f, outgoing ? .02 : .04, .35);
+            }
+            windows[i].visible = true;
+            windows[i].rect = (PaneAnimationRect){40. * i,0,40,100};
+        }
+        strcpy(tab.layout_name, "splits");
+        cocoa_prepare_pane_animation(&w, 2.04);
+        require(a->live_count == 4 && a->count == 4, "reversal duplicated ghosts");
+        for (unsigned i = 0; i < 4; i++) {
+            PaneAnimationFrame *f = find_frame(a, windows[i].id);
+            require(!f->retiring, "reversed sibling remained a ghost");
+            if (existed[i]) {
+                same_rect(pane_animation_sample(f, 0, .35), before[i], "reversal jumped geometry");
+                require(fabs(pane_animation_alpha(f, 0, .35) - alpha[i]) < 1e-8, "reversal jumped opacity");
+            }
+            before[i] = pane_animation_sample(f, .02, .35);
+            alpha[i] = pane_animation_alpha(f, .02, .35);
+        }
+        windows[selected].rect.width -= 3;
+        cocoa_prepare_pane_animation(&w, 2.06);
+        for (unsigned i = 0; i < 4; i++) {
+            PaneAnimationFrame *f = find_frame(a, windows[i].id);
+            same_rect(pane_animation_sample(f, 0, .35), before[i], "retarget jumped geometry");
+            require(fabs(pane_animation_alpha(f, 0, .35) - alpha[i]) < 1e-8, "retarget jumped opacity");
+        }
+        cocoa_prepare_pane_animation(&w, 3);
+        // Enter again after completion; stale ghosts must not accumulate.
+        strcpy(tab.layout_name, "stack");
+        for (unsigned i = 0; i < 4; i++) windows[i].visible = i == selected;
+        windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 4);
+        cocoa_prepare_pane_animation(&w, 5);
+        require(!a->active, "completed Zoom remained active");
+        windows[selected].rect.width -= 1;
+        cocoa_prepare_pane_animation(&w, 6);
+        require(a->count == 1 && a->live_count == 1 && !a->frames[0].retiring, "completed ghosts were re-emitted");
+        // Compatibility and accessibility changes cancel, not retarget, motion.
+        w.viewport_width++;
+        cocoa_prepare_pane_animation(&w, 6.01);
+        require(!a->active && !a->content_valid && !a->capture_previous, "viewport change retained stale animation");
+        tab.id++;
+        cocoa_prepare_pane_animation(&w, 6.02);
+        require(!a->active && !a->content_valid && !a->capture_previous, "tab change retained stale animation");
+        free(a->frames); free(a->next_frames);
+    }
+    // A settled Zoom exit introduces new siblings from beyond the viewport.
+    for (unsigned style = PANE_ANIMATION_SLIDE; style <= PANE_ANIMATION_CASCADE; style++)
+    for (unsigned selected = 0; selected < 4; selected++)
+    for (unsigned retained_ghosts = 0; retained_ghosts < 2; retained_ghosts++) {
+        Window windows[4];
+        for (unsigned i = 0; i < 4; i++)
+            windows[i] = (Window){i + 1, i == selected, {(void *)1}, {0,0,160,100}};
+        Tab tab = {.id=1, .active_window=selected, .num_windows=4, .windows=windows, .layout_name="stack"};
+        OSWindow w = {.tabs=&tab, .viewport_width=160, .viewport_height=100};
+        options.window_zoom_animation = style;
+        if (retained_ghosts) {
+            strcpy(tab.layout_name, "splits");
+            for (unsigned i = 0; i < 4; i++) {
+                windows[i].visible = true;
+                windows[i].rect = (PaneAnimationRect){40. * i,0,40,100};
+            }
+            cocoa_prepare_pane_animation(&w, .1);
+            strcpy(tab.layout_name, "stack");
+            for (unsigned i = 0; i < 4; i++) windows[i].visible = i == selected;
+            windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+            cocoa_prepare_pane_animation(&w, .2);
+            cocoa_prepare_pane_animation(&w, .6);
+        }
+        cocoa_prepare_pane_animation(&w, 1);
+        strcpy(tab.layout_name, "splits");
+        for (unsigned i = 0; i < 4; i++) {
+            windows[i].visible = true;
+            windows[i].rect = (PaneAnimationRect){40. * i,0,retained_ghosts ? 28. + 4 * i : 40,100};
+        }
+        cocoa_prepare_pane_animation(&w, 2);
+        PaneAnimation *a = &w.pane_animation;
+        require(a->count == 4 && a->live_count == 4 && !a->capture_previous, "exit introduced retiring ghosts");
+        for (unsigned i = 0; i < 4; i++) {
+            PaneAnimationFrame *f = find_frame(a, windows[i].id);
+            same_rect(pane_animation_sample(f, .35, .35), f->target, "exit missed endpoint");
+            if (i == selected) continue;
+            require(outside(f->from, 160, 100), "new sibling did not enter from offscreen");
+            require(f->from.width == f->target.width && f->from.height == f->target.height,
+                    "settled sibling reused stale ghost dimensions");
+            if (style == PANE_ANIMATION_CASCADE) {
+                require(f->fade && pane_animation_alpha(f, 0, .35) == 0 &&
+                        pane_animation_alpha(f, .35, .35) == 1, "new cascade sibling did not fade in");
+                same_rect(pane_animation_sample(f, f->delay * .35, .35), f->from, "cascade moved before its delay");
+                require(pane_animation_alpha(f, f->delay * .35, .35) == 0, "cascade faded before its delay");
+                for (unsigned j = 0; j < 4; j++) {
+                    if (j == selected || abs((int)i - (int)selected) >= abs((int)j - (int)selected)) continue;
+                    require(f->delay < find_frame(a, windows[j].id)->delay, "exit cascade ignored distance order");
+                }
+            }
+        }
+        // Exit-to-entry reversal captures the uncomposited live attachment,
+        // not GL_FRONT presentation pixels, so snapshot source stays target.
+        PaneAnimationRect source[4], presented[4]; double alpha[4];
+        for (unsigned i = 0; i < 4; i++) {
+            PaneAnimationFrame *f = find_frame(a, windows[i].id);
+            source[i] = f->target;
+            presented[i] = pane_animation_sample(f, .005, .35);
+            alpha[i] = pane_animation_alpha(f, .005, .35);
+            windows[i].visible = i == selected;
+        }
+        a->content_valid = true; a->capture_previous = false;
+        strcpy(tab.layout_name, "stack"); windows[selected].rect = (PaneAnimationRect){0,0,160,100};
+        cocoa_prepare_pane_animation(&w, 2.005);
+        require(a->capture_previous && a->capture_content, "exit reversal did not capture live content");
+        for (unsigned i = 0; i < 4; i++) {
+            PaneAnimationFrame *f = find_frame(a, windows[i].id);
+            same_rect(pane_animation_sample(f, 0, .35), presented[i], "exit reversal jumped geometry");
+            require(fabs(pane_animation_alpha(f, 0, .35) - alpha[i]) < 1e-8, "exit reversal jumped opacity");
+            if (i != selected) same_rect(f->source, source[i], "live-content snapshot sampled presentation geometry");
+        }
+        // Accessibility can change between display ticks without a layout
+        // mutation; cancel pending captures even on this no-change path.
+        reduce_motion = true;
+        cocoa_prepare_pane_animation(&w, 2.006);
+        require(!a->active && !a->capture_previous, "unchanged disabled layout retained snapshot capture");
+        reduce_motion = false;
+        for (unsigned disabled = 0; disabled < 3; disabled++) {
+            reduce_motion = disabled == 0;
+            options.window_jelly_enabled = disabled != 1;
+            options.window_jelly_duration = disabled == 2 ? 0 : .35;
+            windows[selected].rect.width -= 1;
+            cocoa_prepare_pane_animation(&w, 2.01 + .01 * disabled);
+            require(!a->active && !a->capture_previous, "disabled motion retained a snapshot transition");
+        }
+        reduce_motion = false; options.window_jelly_enabled = true; options.window_jelly_duration = .35;
+        free(a->frames); free(a->next_frames);
+    }
+    // Elastic changes clipping bounds on separate axes, never content size.
+    PaneAnimationFrame elastic = {.style=PANE_ANIMATION_ELASTIC, .from={10,20,40,30}, .target={30,40,120,90}};
+    PaneAnimationRect p = pane_animation_sample(&elastic, .04, .35);
+    require(fabs((p.width - 40) / 80 - (p.height - 30) / 60) > 1e-4, "elastic axes have identical phases");
+    PaneAnimationRect content = pane_animation_content_rect(&elastic, p);
+    require(content.width == 120 && content.height == 90, "elastic scaled its content");
+    same_rect(pane_animation_sample(&elastic, 0, .35), elastic.from, "elastic start is not exact");
+    same_rect(pane_animation_sample(&elastic, .35, .35), elastic.target, "elastic end is not exact");
     return 0;
 }
 '''
@@ -397,6 +667,8 @@ static void capture_previous(OSWindow *w) {
     glDisable(GL_FRAMEBUFFER_SRGB);
     draw_rect(0, 0, width, height, 0x284c70, opacity);
     draw_rect(10, 10, 55, 65, 0x746348, opacity);
+    for (int y = 0; y < 7; y++) for (int x = 0; x < 11; x++)
+        draw_rect(33 + x, 41 + y, 1, 1, ((x + y) & 1) ? 0x36b4ce : 0xd57249, opacity);
     draw_rect(20, 20, 6, 10, 0xffffff, 1);
     unsigned char pixels[160 * 120 * 4];
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -414,11 +686,15 @@ static void paint_source(OSWindow *w, const color_type *backgrounds, int marker_
     // production final-content pass. An sRGB sampler must decode and re-encode
     // these stored RGB channels without unpremultiplying or changing alpha.
     paint_rect(0, 0, width, height, 0xff0000, 1);
-    for (size_t i = 0; i < w->pane_animation.count; i++) {
+    for (size_t i = 0; i < w->pane_animation.live_count; i++) {
         PaneAnimationRect r = w->pane_animation.frames[i].target;
         paint_rect(r.x, r.y, r.width, r.height, backgrounds[i], opacity);
         paint_rect(r.x + marker_offset, r.y + 8, 6, 10, 0xffffff, 1);
         paint_rect(r.x + 2, r.y + 3, 5, 4, i ? 0x5b79c9 : 0x91b75d, opacity);
+        // A high-frequency image patch catches scaling/filtering independently
+        // of solid-color glyphs and backgrounds.
+        for (int y = 0; y < 7; y++) for (int x = 0; x < 11; x++)
+            paint_rect(r.x + 12 + x, r.y + 33 + y, 1, 1, ((x + y) & 1) ? 0x36b4ce : 0xd57249, opacity);
     }
     // Four distinct strips catch a missing restore, wrong origin or accidental
     // clearing of the tab bar and margins, including on freshly rendered frames.
@@ -432,52 +708,86 @@ static void poison_output(void) {
     glDisable(GL_FRAMEBUFFER_SRGB); disable_scissor();
     glClearColor(1, 0, 1, 0); glClear(GL_COLOR_BUFFER_BIT);
 }
+static void capture_content(OSWindow *w) {
+    unsigned char original[160 * 120 * 4], captured[160 * 120 * 4];
+    bind_framebuffer_for_output(w->pane_animation.framebuffer_id);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, original);
+    for (int y = 0; y < height; y++)
+        memcpy(previous_pixels + 4 * (y * width), original + 4 * ((height - 1 - y) * width), 4 * width);
+    // The default framebuffer is intentionally unrelated to the live cache.
+    // Capturing it, or decoding/re-encoding premultiplied RGB, corrupts ghosts.
+    poison_output();
+    w->pane_animation.capture_previous = w->pane_animation.capture_content = true;
+    capture_pane_animation_previous(w);
+    require(!w->pane_animation.capture_previous && !w->pane_animation.capture_content,
+            "live attachment snapshot request was not consumed");
+    require(w->pane_animation.previous_texture_id != 0, "live attachment snapshot was not captured");
+    glBindTexture(GL_TEXTURE_2D, w->pane_animation.previous_texture_id);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, captured);
+    require(!memcmp(original, captured, sizeof(original)), "live attachment snapshot changed encoded RGB or alpha");
+}
+// Independent delayed-opacity oracle, including interrupted partial fades.
+static double expected_alpha(const PaneAnimationFrame *f, double t, double duration) {
+    if (!f->fade) return 1;
+    double start = duration * f->delay, p;
+    if (t <= start) p = 0;
+    else if (t >= duration) p = 1;
+    else p = (1 - exp(-8 * (t - start) / (duration - start))) / (1 - exp(-8));
+    return f->alpha_from * (1 - p) + f->alpha_to * p;
+}
 static void check_pixels(OSWindow *w, const color_type *backgrounds, double t) {
     PaneAnimation *a = &w->pane_animation;
     unsigned char pixels[160 * 120 * 4];
     GLint bound; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
     require((GLuint)bound == framebuffer, "compositor did not bind the output framebuffer");
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    Viewport presentations[2];
+    Viewport presentations[4];
     require(a->count <= arraysz(presentations), "too many test panes");
     for (size_t i = 0; i < a->count; i++) {
-        PaneAnimationRect p = a->style == PANE_ANIMATION_FOCUS && a->frames[i].id != a->foreground_id ?
-            a->frames[i].target : pane_animation_sample(a->frames + i, t, a->duration);
+        PaneAnimationFrame *f = a->frames + i;
+        PaneAnimationRect p = a->style == PANE_ANIMATION_FOCUS && f->id != a->foreground_id ?
+            (f->retiring ? f->source : f->target) : pane_animation_sample(f, t, a->duration);
         presentations[i] = (Viewport){round(p.x), round(p.y), round(p.width), round(p.height)};
     }
     int whites = 0, expected_whites = 0;
     for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
         unsigned char expected[4];
+        bool crisp_content = false;
         memcpy(expected, source_pixels + 4 * (y * width + x), 4);
         if (x >= central.left && x < central.right && y >= central.top && y < central.bottom) {
             rgba(options.background, opacity, expected);
             bool focus = a->style == PANE_ANIMATION_FOCUS && a->previous_texture_id;
             if (focus) {
                 double p = pane_animation_ease(t, a->duration);
+                unsigned char old[4];
+                memcpy(old, previous_pixels + 4 * (y * width + x), 4);
                 for (unsigned channel = 0; channel < 4; channel++)
-                    expected[channel] = (unsigned char)round(previous_pixels[4 * (y * width + x) + channel] * (1 - p) +
-                        expected[channel] * p);
+                    expected[channel] = (unsigned char)round(old[channel] * (1 - p) + expected[channel] * p);
             }
-            // The chosen zoom pane must win all overlap from t=0, regardless
-            // of its position in the layout's frame array.
             for (unsigned layer = 0; layer < 2; layer++) for (size_t i = 0; i < a->count; i++) {
                 if ((a->frames[i].id == a->foreground_id) != (layer == 1)) continue;
                 PaneAnimationFrame *f = a->frames + i;
-                bool fading = focus && f->id != a->foreground_id;
+                bool fading = (focus && f->id != a->foreground_id) || f->fade;
                 Viewport p = presentations[i];
                 int dx = x - p.left, dy = y - p.top;
                 if (dx < 0 || dy < 0 || dx >= p.width || dy >= p.height) continue;
+                crisp_content = false;
                 unsigned char under[4]; memcpy(under, expected, 4);
+                PaneAnimationRect rect = f->retiring ? f->source : f->target;
+                const unsigned char *cache = f->retiring ? previous_pixels : source_pixels;
                 rgba(backgrounds[i], opacity, expected);
-                // Reveal clips stationary final-layout content; the other
-                // styles move the original-sized content with the pane.
-                int sx = f->style == PANE_ANIMATION_REVEAL ? x : (int)f->target.x + dx;
-                int sy = f->style == PANE_ANIMATION_REVEAL ? y : (int)f->target.y + dy;
-                if (sx >= f->target.x && sy >= f->target.y && sx < f->target.x + f->target.width &&
-                    sy < f->target.y + f->target.height && sx >= 0 && sx < width && sy >= 0 && sy < height)
-                    memcpy(expected, source_pixels + 4 * (sy * width + sx), 4);
+                // Reveal clips stationary final-layout content; all other
+                // styles translate original-sized glyph/image pixels only.
+                int sx = f->style == PANE_ANIMATION_REVEAL ? x : (int)rect.x + dx;
+                int sy = f->style == PANE_ANIMATION_REVEAL ? y : (int)rect.y + dy;
+                bool has_source = sx >= rect.x && sy >= rect.y && sx < rect.x + rect.width &&
+                    sy < rect.y + rect.height && sx >= 0 && sx < width && sy >= 0 && sy < height;
+                if (has_source) memcpy(expected, cache + 4 * (sy * width + sx), 4);
+                if (has_source && !fading) crisp_content = true;
                 if (fading) {
-                    double progress = pane_animation_ease(t, a->duration);
+                    double progress = focus && f->id != a->foreground_id ?
+                        pane_animation_ease(t, a->duration) : expected_alpha(f, t, a->duration);
+                    if (!has_source) progress = 0;
                     for (unsigned channel = 0; channel < 4; channel++)
                         expected[channel] = (unsigned char)round(under[channel] * (1 - progress) + expected[channel] * progress);
                 }
@@ -488,10 +798,13 @@ static void check_pixels(OSWindow *w, const color_type *backgrounds, double t) {
         bool marker = expected[0] > 250 && expected[1] > 250 && expected[2] > 250;
         require(marker == white, "glyph pixels were scaled, filtered or clipped incorrectly");
         whites += white; expected_whites += marker;
+        if (crisp_content) for (unsigned channel = 0; channel < 4; channel++)
+            require(v[channel] == expected[channel], "source or endpoint content lost exact pixels");
         for (int channel = 0; channel < 4; channel++) if (abs(v[channel] - expected[channel]) > 2)
             fatal("Pixel (%d,%d) channel %d: got %u expected %u (sRGB=%d alpha=%.1f t=%.3f panes=%zu)\n",
                   x, y, channel, v[channel], expected[channel], global_state.supports_framebuffer_srgb, opacity, t, a->count);
-        require(!(v[0] > 250 && v[1] < 5), "adjacent pane pixels leaked into animation");
+        if (v[0] > 250 && v[1] < 5)
+            fatal("Adjacent pane pixels leaked at (%d,%d), style=%d t=%.3f panes=%zu\n", x, y, a->style, t, a->count);
     }
     require(whites == expected_whites, "incorrect unscaled glyph footprint");
     // Drawing a presentation frame must never overwrite the unscaled cache.
@@ -554,6 +867,42 @@ static void expect_pane(Region r, color_type bg, int glyph, color_type output, i
     expect_rect(r.left + 2, r.top + 3, 5, 4, output, opacity);
     if (cursor_visible) expect_rect(r.left + cursor, r.top + 25, 3, 8, 0x41dce8, 1);
 }
+static void check_source_foreground(GLuint vao) {
+    ColorProfile profiles[] = {{.overridden.default_bg.rgb=0x5387b3}, {.overridden.default_bg.rgb=0xad6d39}};
+    Screen screens[] = {{.color_profile=profiles}, {.color_profile=profiles + 1}};
+    Window windows[] = {
+        {.id=1, .visible=true, .render_data={.screen=screens, .geometry={18,24,100,84}}},
+        {.id=2, .visible=true, .render_data={.screen=screens + 1, .geometry={70,24,142,84}}},
+    };
+    Tab tab = {.border_rects.vao_idx=vao, .num_windows=2, .windows=windows};
+    PaneAnimationFrame frames[] = {
+        {.id=1, .from={18,24,82,60}, .target={18,24,82,60}},
+        {.id=2, .from={70,24,72,60}, .target={70,24,72,60}},
+    };
+    OSWindow w = {.viewport_width=width, .viewport_height=height, .tabs=&tab, .num_tabs=1,
+        .pane_animation={.active=true, .frames=frames, .count=2, .live_count=2, .duration=.35, .foreground_id=1}};
+    central = (Region){6,12,width - 7,height - 9};
+    render_prepared_os_window_content(&w, 0x5387b3, 2, false, 0);
+    poison_output(); draw_pane_animation(&w, &tab, 0);
+    unsigned char actual[4], expected[4];
+    glReadPixels(80,height - 50 - 1,1,1,GL_RGBA,GL_UNSIGNED_BYTE,actual);
+    rgba(0x5387b3,opacity,expected);
+    for (unsigned c=0;c<4;c++) require(abs(actual[c]-expected[c])<=2,
+        "foreground source pixels were overwritten by a later sibling");
+    // A partial sibling redraw can overlap an otherwise-clean Zoom owner.
+    // The active terminal is deliberately not the presentation foreground.
+    tab.active_window = 1;
+    w.pane_animation.overlapping_content = w.pane_animation.partial_content = true;
+    windows[0].animation_content_dirty = false; windows[1].animation_content_dirty = true;
+    profiles[1].overridden.default_bg.rgb = 0x7c43a9;
+    screens[1].output_rgb = 0x3da96c;
+    render_prepared_os_window_content(&w, 0x7c43a9, 2, false, .04);
+    poison_output(); draw_pane_animation(&w, &tab, .04);
+    glReadPixels(80,height - 50 - 1,1,1,GL_RGBA,GL_UNSIGNED_BYTE,actual);
+    for (unsigned c=0;c<4;c++) require(abs(actual[c]-expected[c])<=2,
+        "partial sibling redraw overwrote clean foreground source pixels");
+    free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
+}
 static void check_content_refresh(GLuint vao) {
     const color_type backgrounds[] = {0x5387b3, 0xad6d39};
     ColorProfile profiles[] = {{.overridden.default_bg.rgb=0x5387b3}, {.overridden.default_bg.rgb=0xad6d39}};
@@ -574,7 +923,7 @@ static void check_content_refresh(GLuint vao) {
         frames[i].position_spring = frames[i].size_spring = pane_animation_spring(pane_animation_damping(80, 6.8, 0));
     OSWindow w = {.viewport_width=width, .viewport_height=height, .tabs=&tab, .num_tabs=1,
         .tab_bar_render_data.screen=screens,
-        .pane_animation={.active=true, .frames=frames, .count=2, .duration=.35}};
+        .pane_animation={.active=true, .frames=frames, .count=2, .live_count=2, .duration=.35}};
     central = (Region){6, 12, width - 7, height - 9};
     Region left = windows[0].render_data.geometry, right = windows[1].render_data.geometry;
     for (unsigned tick = 0; tick < 5; tick++) {
@@ -625,6 +974,73 @@ static void check_content_refresh(GLuint vao) {
     }
     free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
 }
+static void check_layered_styles(GLuint vao) {
+    const color_type backgrounds[] = {0x5387b3, 0xad6d39, 0x6c9d56, 0x8d64a7};
+    ColorProfile profiles[4]; Screen screens[4]; Window windows[4];
+    memset(profiles, 0, sizeof(profiles)); memset(screens, 0, sizeof(screens)); memset(windows, 0, sizeof(windows));
+    for (unsigned i = 0; i < 4; i++) {
+        profiles[i].overridden.default_bg.rgb = backgrounds[i];
+        screens[i].color_profile = profiles + i;
+        windows[i].id = i + 1; windows[i].render_data.screen = screens + i;
+    }
+    Tab tab = {.border_rects.vao_idx=vao, .num_windows=4, .windows=windows};
+    const double times[] = {0, .015, .04, .085, .16, .28, .35};
+    for (unsigned style = PANE_ANIMATION_SLIDE; style <= PANE_ANIMATION_ELASTIC; style++)
+    for (unsigned foreground = 0; foreground < 4; foreground++)
+    for (unsigned entering = 0; entering < 2; entering++)
+    for (unsigned content_snapshot = 0; content_snapshot < (entering && style != PANE_ANIMATION_ELASTIC ? 2 : 1); content_snapshot++) {
+        PaneAnimationFrame frames[4]; memset(frames, 0, sizeof(frames));
+        unsigned live = entering && style != PANE_ANIMATION_ELASTIC ? 1 : 4;
+        // Live foreground first on entry, but any array position on exit.
+        for (unsigned i = 0; i < 4; i++) {
+            unsigned pane = live == 1 ? (i ? (i <= foreground ? i - 1 : i) : foreground) : i;
+            PaneAnimationRect split = {8. + 36 * pane,20,32,80};
+            PaneAnimationRect full = {8,16,136,90};
+            PaneAnimationFrame *f = frames + i;
+            f->id = pane + 1; f->style = style;
+            bool owner = pane == foreground;
+            f->from = entering ? split : full;
+            f->target = entering ? full : split;
+            if (!owner && style != PANE_ANIMATION_ELASTIC) {
+                // Different snapshot/live locations catch wrong texture and
+                // source-rectangle selection, even with matching pane sizes.
+                f->source = (PaneAnimationRect){10. + 14 * pane,content_snapshot ? 24 : 10,32,65};
+                PaneAnimationRect offscreen = {pane < foreground ? -40 : width + 8,20,32,80};
+                if (entering) {
+                    f->retiring = true;
+                    f->from = (PaneAnimationRect){8. + 36 * pane,20,32,65};
+                    f->target = offscreen; f->target.height = 65;
+                } else {f->from = offscreen; f->target = split;}
+                if (style == PANE_ANIMATION_CASCADE) {
+                    f->fade = true; f->delay = .06 * abs((int)pane - (int)foreground);
+                    f->alpha_from = entering ? .83 : .17;
+                    f->alpha_to = entering ? 0 : 1;
+                }
+            }
+        }
+        color_type ordered_backgrounds[4];
+        for (unsigned i = 0; i < 4; i++) ordered_backgrounds[i] = backgrounds[frames[i].id - 1];
+        OSWindow w = {.viewport_width=width, .viewport_height=height,
+            .pane_animation={.active=true, .frames=frames, .count=4, .live_count=live, .duration=.35,
+                             .style=style, .foreground_id=foreground + 1}};
+        central = (Region){6,12,width - 7,height - 9};
+        prepare_pane_animation_target(&w);
+        if (live == 1) {
+            if (content_snapshot) {
+                paint_source(&w, ordered_backgrounds, 8);
+                capture_content(&w);
+            } else capture_previous(&w);
+        }
+        paint_source(&w, ordered_backgrounds, content_snapshot ? 16 : 8);
+        for (unsigned tick = 0; tick < arraysz(times); tick++) {
+            poison_output(); draw_pane_animation(&w, &tab, times[tick]);
+            check_pixels(&w, ordered_backgrounds, times[tick]);
+        }
+        w.pane_animation.active = false; draw_pane_animation(&w, &tab, .35);
+        require(!w.pane_animation.previous_texture_id, "completed ghost retained snapshot");
+        free_framebuffer(&w.pane_animation.framebuffer_id); free_texture(&w.pane_animation.texture_id);
+    }
+}
 int main(void) {
     CGLPixelFormatAttribute attrs[] = {kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
         kCGLPFAColorSize, (CGLPixelFormatAttribute)24, kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8, 0};
@@ -661,7 +1077,7 @@ int main(void) {
         {{15,10,20,15}, {20,20,60,45}}, // Clip part of the glyph.
     };
     const double times[] = {0, .025, .08, .16, .35};
-    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_FOCUS; style++)
+    for (unsigned style = PANE_ANIMATION_SPRING; style <= PANE_ANIMATION_ELASTIC; style++)
     for (unsigned srgb = 0; srgb < 2; srgb++) for (unsigned translucent = 0; translucent < 2; translucent++)
     for (unsigned c = 0; c <= arraysz(pairs) + 2; c++) {
         global_state.supports_framebuffer_srgb = srgb;
@@ -693,7 +1109,8 @@ int main(void) {
             }
         }
         OSWindow w = {.viewport_width=width - 1, .viewport_height=height - 1,
-            .pane_animation={.active=true, .frames=frames, .count=two_panes ? 2 : 1, .duration=.35, .style=style,
+            .pane_animation={.active=true, .frames=frames, .count=two_panes ? 2 : 1, .live_count=two_panes ? 2 : 1,
+                             .duration=.35, .style=style,
                              .foreground_id=zoom_overlap ? (c == arraysz(pairs) + 1 ? 1 : 2) : 1}};
         // Exercise size-mismatch recreation using only small attachments.
         prepare_pane_animation_target(&w); w.pane_animation.content_valid = true;
@@ -738,8 +1155,10 @@ int main(void) {
         global_state.supports_framebuffer_srgb = srgb;
         opacity = translucent ? .5f : 1.f;
         check_content_refresh(vao);
+        check_layered_styles(vao);
+        check_source_foreground(vao);
     }
-    puts("Spring/Smooth/Reveal/Focus: unscaled glyphs, clipping, two panes, RGB, sRGB, alpha, fades, cache reuse and live refresh passed");
+    puts("Spring/Smooth/Reveal/Focus/Slide/Cascade/Elastic: unscaled glyphs/images, clipping, four-pane stacking, RGB, sRGB, alpha, delayed fades, ghosts, cache reuse and live refresh passed");
     glDeleteFramebuffers(1, &framebuffer); glDeleteTextures(1, &output); glDeleteVertexArrays(1, &vao);
     for (int p = 0; p < 2; p++) {
         glDeleteShader(shader_ids[p][0]); glDeleteShader(shader_ids[p][1]); glDeleteProgram(programs[p]);

@@ -14,6 +14,9 @@ typedef enum {
     PANE_ANIMATION_SMOOTH,
     PANE_ANIMATION_REVEAL,
     PANE_ANIMATION_FOCUS,
+    PANE_ANIMATION_SLIDE,
+    PANE_ANIMATION_CASCADE,
+    PANE_ANIMATION_ELASTIC,
 } PaneAnimationStyle;
 
 typedef struct {
@@ -29,15 +32,18 @@ typedef struct {
     PaneAnimationRect from, target;
     PaneAnimationSpring position_spring, size_spring;
     PaneAnimationStyle style;
+    PaneAnimationRect source;
+    double delay, alpha_from, alpha_to;
+    bool retiring, fade;
 } PaneAnimationFrame;
 
 typedef struct {
     PaneAnimationFrame *frames, *next_frames;
-    size_t count, capacity;
-    uint64_t tab_id, foreground_id;
+    size_t count, live_count, capacity;
+    uint64_t tab_id, foreground_id, zoomed_id;
     int width, height;
     bool active, content_valid, reuse_content, partial_content, overlapping_content;
-    bool stack_layout, capture_previous;
+    bool stack_layout, capture_previous, capture_content;
     PaneAnimationStyle style;
     double started_at, duration, texture_used_at;
     uint32_t texture_id, framebuffer_id, previous_texture_id;
@@ -87,15 +93,60 @@ pane_animation_ease(double elapsed, double duration) {
     return -expm1(-8. * elapsed / duration) / -expm1(-8.);
 }
 
+// Delay is a fraction of the total duration, never an added tail.
+static inline double
+pane_animation_frame_progress(const PaneAnimationFrame *frame, double elapsed, double duration) {
+    if (elapsed <= frame->delay * duration) return 0.;
+    if (elapsed >= duration) return 1.;
+    return pane_animation_ease(elapsed - frame->delay * duration, duration * (1. - frame->delay));
+}
+
+static inline double
+pane_animation_alpha(const PaneAnimationFrame *frame, double elapsed, double duration) {
+    if (!frame->fade) return 1.;
+    double p = pane_animation_frame_progress(frame, elapsed, duration);
+    return frame->alpha_from + (frame->alpha_to - frame->alpha_from) * p;
+}
+
+// Move a sibling completely beyond the nearest edge in its direction away
+// from the focused pane. Geometry remains unscaled throughout the flight.
+static inline PaneAnimationRect
+pane_animation_slide_rect(PaneAnimationRect rect, PaneAnimationRect origin, double width, double height) {
+    double dx = rect.x + rect.width / 2. - origin.x - origin.width / 2.;
+    double dy = rect.y + rect.height / 2. - origin.y - origin.height / 2.;
+    if (fabs(dx) / fmax(1., width) >= fabs(dy) / fmax(1., height))
+        rect.x = dx < 0 ? -rect.width : width;
+    else rect.y = dy < 0 ? -rect.height : height;
+    return rect;
+}
+
+static inline double
+pane_animation_stagger(PaneAnimationRect rect, PaneAnimationRect origin, double width, double height) {
+    double dx = rect.x + rect.width / 2. - origin.x - origin.width / 2.;
+    double dy = rect.y + rect.height / 2. - origin.y - origin.height / 2.;
+    return .24 * fmin(1., hypot(dx, dy) / fmax(1., hypot(width, height)));
+}
+
+static inline double
+pane_animation_elastic_progress(double elapsed, double duration, double frequency) {
+    if (elapsed <= 0) return 0.;
+    if (elapsed >= duration) return 1.;
+    double t = elapsed / duration;
+    // The endpoint envelope removes the final snap of a truncated spring.
+    return 1. - exp(-7. * t) * cos(frequency * t) * (1. - t);
+}
+
 static inline PaneAnimationRect
 pane_animation_sample(const PaneAnimationFrame *frame, double elapsed, double duration) {
     double p = frame->style == PANE_ANIMATION_SPRING ?
-        pane_animation_progress(elapsed, duration, &frame->position_spring) : pane_animation_ease(elapsed, duration);
+        pane_animation_progress(elapsed, duration, &frame->position_spring) : pane_animation_frame_progress(frame, elapsed, duration);
     double s = frame->style != PANE_ANIMATION_SPRING || frame->position_spring.damping == frame->size_spring.damping ? p :
         pane_animation_progress(elapsed, duration, &frame->size_spring);
+    double sx = frame->style == PANE_ANIMATION_ELASTIC ? pane_animation_elastic_progress(elapsed, duration, 11.) : s;
+    double sy = frame->style == PANE_ANIMATION_ELASTIC ? pane_animation_elastic_progress(elapsed, duration, 8.) : s;
     PaneAnimationRect a = frame->from, b = frame->target;
-    double width = fmax(0., a.width + (b.width - a.width) * s);
-    double height = fmax(0., a.height + (b.height - a.height) * s);
+    double width = fmax(0., a.width + (b.width - a.width) * sx);
+    double height = fmax(0., a.height + (b.height - a.height) * sy);
     double cx = a.x + a.width / 2. + (b.x + b.width / 2. - a.x - a.width / 2.) * p;
     double cy = a.y + a.height / 2. + (b.y + b.height / 2. - a.y - a.height / 2.) * p;
     return (PaneAnimationRect){cx - width / 2., cy - height / 2., width, height};
@@ -104,5 +155,7 @@ pane_animation_sample(const PaneAnimationFrame *frame, double elapsed, double du
 static inline PaneAnimationRect
 pane_animation_content_rect(const PaneAnimationFrame *frame, PaneAnimationRect presentation) {
     if (frame->style == PANE_ANIMATION_REVEAL) return frame->target;
-    return (PaneAnimationRect){presentation.x, presentation.y, frame->target.width, frame->target.height};
+    PaneAnimationRect source = frame->retiring ? frame->source : frame->target;
+    return (PaneAnimationRect){presentation.x, presentation.y, source.width, source.height};
 }
+

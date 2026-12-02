@@ -9,6 +9,23 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- macOS: Keep the Zoom pane above siblings while rendering both source content
+  and animation frames. Temporarily hide native search and command controls
+  during pane transitions, keeping text, images and borders sharp throughout.
+
+- macOS: Add Slide, Cascade and Elastic Zoom styles to
+  :opt:`window_zoom_animation`, keeping Spring as the default. Slide moves other
+  panes outward on entry and back on exit; Cascade slides and fades them with
+  a distance-based stagger within the configured duration; Elastic stretches
+  pane bounds horizontally and vertically out of phase with a light rebound.
+  Text and images remain at their original pixels without scaling or rotation,
+  and the zoomed pane stays in front through entry and exit. All styles use
+  :opt:`window_jelly_duration` and respect the animation disable settings and
+  macOS Reduce Motion.
+
+- macOS: Keep the zoomed pane's content and borders in front until the exit
+  animation finishes, including when focus changes or the transition is retargeted.
+
 - Agents: Do not list short-lived management invocations such as
   ``omp update``, ``opencode update``, ``claude mcp`` or version/help/completion
   commands in the Agents sidebar as live agent sessions.

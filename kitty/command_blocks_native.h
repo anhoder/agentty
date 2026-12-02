@@ -49,7 +49,7 @@ static const void *kitty_command_blocks_key = &kitty_command_blocks_key;
     unsigned columns, lines;
     int selected_start, selected_output, selected_end, selected_y;
     BOOL has_selection;
-    CGFloat cell_height, pixel_offset, gutter_width, text_left;
+    CGFloat cell_height, pixel_offset, gutter_width, text_left, text_top;
     BOOL theme_known, dark_theme;
     NSRect selection_rect;
     unsigned selected_flags;
@@ -395,8 +395,9 @@ command_blocks_info(Screen *screen, int y) {
         while (next < (int)screen->lines && screen_command_visual_to_row(screen, next) < end) ++next;
         if (has_selection && start == selected_start) {
             selected_y = y; selected_output = output; selected_end = end;
-            CGFloat top = MAX(0, y * cell_height + pixel_offset);
-            CGFloat bottom = MIN(NSHeight(self.bounds), next * cell_height + pixel_offset);
+            CGFloat top = y < 0 || (y == 0 && pixel_offset == 0) ? 0 : text_top + y * cell_height + pixel_offset;
+            CGFloat bottom = next == (int)screen->lines ? NSHeight(self.bounds) :
+                MIN(NSHeight(self.bounds), text_top + next * cell_height + pixel_offset);
             int editing_y = output == end ? command_blocks_editing_row(screen) : INT_MIN;
             if (editing_y >= y && editing_y < next)
                 bottom = NSHeight(self.bounds);
@@ -429,9 +430,9 @@ command_blocks_info(Screen *screen, int y) {
             if (@available(macOS 10.14, *)) marker.contentTintColor = selected ? NSColor.controlAccentColor : nil;
             marker.needsDisplay = YES;
         }
-        CGFloat marker_top = visual * cell_height + pixel_offset;
+        CGFloat marker_top = text_top + visual * cell_height + pixel_offset;
         CGFloat marker_y = MAX(0, marker_top);
-        CGFloat marker_bottom = MIN(NSHeight(self.bounds), MIN(next * cell_height + pixel_offset, marker_top + MAX(16, cell_height)));
+        CGFloat marker_bottom = MIN(NSHeight(self.bounds), MIN(text_top + next * cell_height + pixel_offset, marker_top + MAX(16, cell_height)));
         CGFloat marker_width = MIN(12, NSWidth(self.bounds));
         CGFloat marker_x = MAX(0, text_left - marker_width - 2);
         marker.frame = NSMakeRect(marker_x, marker_y, marker_width, MAX(0, marker_bottom - marker_y));
@@ -469,14 +470,14 @@ command_blocks_info(Screen *screen, int y) {
     if (NSIsEmptyRect(selection_rect)) return;
     [[NSColor.labelColor colorWithAlphaComponent:dark_theme ? 0.14 : 0.08] setFill];
     CGFloat top = NSMinY(selection_rect), bottom = NSMaxY(selection_rect);
-    CGFloat width = MAX(0, NSWidth(self.bounds) - text_left);
-    if (top > 0) NSRectFillUsingOperation(NSMakeRect(text_left, 0, width, top), NSCompositingOperationSourceOver);
+    CGFloat width = NSWidth(self.bounds);
+    if (top > 0) NSRectFillUsingOperation(NSMakeRect(0, 0, width, top), NSCompositingOperationSourceOver);
     if (bottom < NSHeight(self.bounds))
-        NSRectFillUsingOperation(NSMakeRect(text_left, bottom, width, NSHeight(self.bounds) - bottom), NSCompositingOperationSourceOver);
+        NSRectFillUsingOperation(NSMakeRect(0, bottom, width, NSHeight(self.bounds) - bottom), NSCompositingOperationSourceOver);
     [[NSColor.separatorColor colorWithAlphaComponent:0.62] setStroke];
     NSBezierPath *rules = [NSBezierPath bezierPath];
-    if (top > 0) { [rules moveToPoint:NSMakePoint(text_left, top + 0.5)]; [rules lineToPoint:NSMakePoint(NSWidth(self.bounds), top + 0.5)]; }
-    if (bottom < NSHeight(self.bounds)) { [rules moveToPoint:NSMakePoint(text_left, bottom - 0.5)]; [rules lineToPoint:NSMakePoint(NSWidth(self.bounds), bottom - 0.5)]; }
+    if (top > 0) { [rules moveToPoint:NSMakePoint(0, top + 0.5)]; [rules lineToPoint:NSMakePoint(width, top + 0.5)]; }
+    if (bottom < NSHeight(self.bounds)) { [rules moveToPoint:NSMakePoint(0, bottom - 0.5)]; [rules lineToPoint:NSMakePoint(width, bottom - 0.5)]; }
     rules.lineWidth = 1; [rules stroke];
 }
 - (void)activateRow:(int)y screen:(Screen *)screen {
@@ -511,6 +512,11 @@ command_blocks_info(Screen *screen, int y) {
     [self toggleRow:marker->viewport_y screen:screen];
     PyGILState_Release(gil);
 }
+- (int)rowAtPoint:(NSPoint)point screen:(Screen *)screen {
+    int first = pixel_offset > 0 ? -1 : 0;
+    int y = (int)floor((point.y - text_top - pixel_offset) / cell_height);
+    return command_blocks_click_row(screen, MAX(first, MIN((int)screen->lines - 1, y)));
+}
 - (void)observeTerminalEvent:(NSEvent *)event atPoint:(NSPoint)point {
     if (event.type == NSEventTypeScrollWheel) { pending_content_click = NO; pending_y = INT_MIN; return; }
     if (event.type == NSEventTypeLeftMouseDragged) {
@@ -526,7 +532,7 @@ command_blocks_info(Screen *screen, int y) {
         Screen *screen = [self liveScreen];
         if (!screen || cell_height <= 0) return;
         [self refresh:screen scale:MAX(1, self.window.backingScaleFactor)];
-        int y = command_blocks_click_row(screen, (int)floor((point.y - pixel_offset) / cell_height)), start, output, end;
+        int y = [self rowAtPoint:point screen:screen], start, output, end;
         if (!screen_command_block_at(screen, y, &start, &output, &end)) return;
         pointer_down = point; pending_y = y; pending_start = start; pending_screen = screen;
         pending_generation = screen->command_blocks_generation; pending_history = screen->search_history_added;
@@ -538,7 +544,7 @@ command_blocks_info(Screen *screen, int y) {
     if (event.type != NSEventTypeLeftMouseUp || !pending_content_click) return;
     pending_content_click = NO;
     Screen *screen = [self liveScreen];
-    int y = screen && cell_height > 0 ? command_blocks_click_row(screen, (int)floor((point.y - pixel_offset) / cell_height)) : INT_MIN;
+    int y = screen && cell_height > 0 ? [self rowAtPoint:point screen:screen] : INT_MIN;
     int start, output, end;
     CGFloat dx = point.x - pointer_down.x, dy = point.y - pointer_down.y;
     if (screen && screen == pending_screen && dx * dx + dy * dy <= 9 && NSPointInRect(point, self.bounds) &&
@@ -634,11 +640,38 @@ command_blocks_for_window(NSWindow *window) {
     return objc_getAssociatedObject(window, kitty_command_blocks_key);
 }
 
+static NSRect
+command_blocks_frame(KittyCommandBlocks *overlay, const Window *pane, NSRect bounds, BOOL flipped, CGFloat scale) {
+    const WindowGeometry *g = &pane->render_data.geometry;
+    // Match the terminal's mouse bounds: include inner padding, never margins or borders.
+    CGFloat left = MAX(NSMinX(bounds), NSMinX(bounds) +
+        ((CGFloat)g->left - pane->padding.left - pane->size_mismatch_padding.left) / scale);
+    CGFloat right = MIN(NSMaxX(bounds), NSMinX(bounds) +
+        ((CGFloat)g->right + pane->padding.right + pane->size_mismatch_padding.right) / scale);
+    CGFloat top = MAX(0, ((CGFloat)g->top - pane->padding.top - pane->size_mismatch_padding.top) / scale);
+    CGFloat bottom = MIN(NSHeight(bounds),
+        ((CGFloat)g->bottom + pane->padding.bottom + pane->size_mismatch_padding.bottom) / scale);
+    overlay->text_left = NSMinX(bounds) + g->left / scale - left;
+    overlay->text_top = g->top / scale - top;
+    overlay->gutter_width = command_blocks_gutter_padding(pane, scale);
+    CGFloat height = MAX(0, bottom - top);
+    CGFloat y = flipped ? NSMinY(bounds) + top : NSMaxY(bounds) - top - height;
+    return NSMakeRect(left, y, MAX(0, right - left), height);
+}
+
 static void
 position_command_blocks(OSWindow *osw) {
     if (!osw || !osw->handle) return;
     NSWindow *window = glfwGetCocoaWindow(osw->handle);
     NSMutableDictionary<NSNumber *, KittyCommandBlocks *> *overlays = command_blocks_for_window(window);
+    if (osw->pane_animation.active) {
+        for (KittyCommandBlocks *overlay in overlays.objectEnumerator) {
+            overlay.hidden = YES;
+            overlay->pending_content_click = NO; overlay->pending_y = INT_MIN;
+            [overlay->info_popover close];
+        }
+        return;
+    }
     // Instantiate controls lazily for every enabled visible pane, not just the focused one.
     if (osw->active_tab < osw->num_tabs) {
         Tab *tab = osw->tabs + osw->active_tab;
@@ -674,18 +707,8 @@ position_command_blocks(OSWindow *osw) {
             [overlay clearSelection]; overlay.hidden = YES; continue;
         }
         CGFloat scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
-        const WindowGeometry *g = &pane->render_data.geometry;
-        NSRect bounds = window.contentView.bounds;
-        CGFloat padding = command_blocks_gutter_padding(pane, scale);
-        CGFloat left = MAX(NSMinX(bounds), NSMinX(bounds) + g->left / scale - padding);
-        overlay->text_left = NSMinX(bounds) + g->left / scale - left;
-        overlay->gutter_width = overlay->text_left > 0 ? overlay->text_left : 3;
-        CGFloat right = MIN(NSMaxX(bounds), NSMinX(bounds) + g->right / scale);
-        CGFloat top = MAX(0, g->top / scale), bottom = MIN(NSHeight(bounds), g->bottom / scale);
-        CGFloat height = MAX(0, bottom - top);
-        if (right <= left || height <= 0) { overlay.hidden = YES; continue; }
-        CGFloat y = window.contentView.isFlipped ? NSMinY(bounds) + top : NSMaxY(bounds) - top - height;
-        NSRect frame = NSMakeRect(left, y, right - left, height);
+        NSRect frame = command_blocks_frame(overlay, pane, window.contentView.bounds, window.contentView.isFlipped, scale);
+        if (NSIsEmptyRect(frame)) { overlay.hidden = YES; continue; }
         if (!NSEqualRects(overlay.frame, frame)) overlay.frame = frame;
         overlay.hidden = NO;
         [overlay refresh:screen scale:scale];

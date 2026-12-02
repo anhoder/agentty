@@ -177,6 +177,9 @@ window_zoom_animation(PyObject *x) {
     if (strcmp(name, "smooth") == 0) return PANE_ANIMATION_SMOOTH;
     if (strcmp(name, "reveal") == 0) return PANE_ANIMATION_REVEAL;
     if (strcmp(name, "focus") == 0) return PANE_ANIMATION_FOCUS;
+    if (strcmp(name, "slide") == 0) return PANE_ANIMATION_SLIDE;
+    if (strcmp(name, "cascade") == 0) return PANE_ANIMATION_CASCADE;
+    if (strcmp(name, "elastic") == 0) return PANE_ANIMATION_ELASTIC;
     return PANE_ANIMATION_SPRING;
 }
 

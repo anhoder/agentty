@@ -298,6 +298,7 @@ static void reset_fixture(KittyCommandBlocks *view) {
     global_state.opts.pixel_scroll = false;
     view.frame = NSMakeRect(0, 0, 760, 320);
     view->gutter_width = view->text_left = 18;
+    view->text_top = 0;
     [view clearSelection];
     [view refresh:&fixture_screen scale:1];
 }
@@ -745,7 +746,7 @@ static void render(KittyCommandBlocks *view, CGFloat width, BOOL light, NSString
         const int row = screen_command_visual_to_row(&fixture_screen, y) + fixture_shift(&fixture_screen);
         NSString *text = row >= 0 && (NSUInteger)row < terminal.count ? terminal[row] : (row < 0 ? @"historical command output" : @"");
         CGFloat row_top = y * 20 + view->pixel_offset;
-        [text drawAtPoint:NSMakePoint(view->text_left, 320 - row_top - 16) withAttributes:attributes];
+        [text drawAtPoint:NSMakePoint(view->text_left, 320 - view->text_top - row_top - 16) withAttributes:attributes];
     }
     [NSGraphicsContext restoreGraphicsState];
     [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
@@ -761,6 +762,79 @@ static void render(KittyCommandBlocks *view, CGFloat width, BOOL light, NSString
     NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     require_true([png writeToFile:path atomically:YES], "write native in-memory render");
 }
+static void probe_padded_cover(KittyCommandBlocks *view) {
+    reset_fixture(view);
+    Window pane = {0};
+    NSRect bounds = NSMakeRect(5, 7, 800, 380);
+    for (unsigned scale = 1; scale <= 2; ++scale) {
+        pane.render_data.geometry = (WindowGeometry){.left = 40 * scale, .top = 30 * scale,
+            .right = 720 * scale, .bottom = 290 * scale, .spaces = {80, 80, 80, 80}};
+        pane.padding.left = 20 * scale; pane.padding.top = 10 * scale;
+        pane.padding.right = 16 * scale; pane.padding.bottom = 14 * scale;
+        pane.size_mismatch_padding.left = 2 * scale; pane.size_mismatch_padding.top = 3 * scale;
+        pane.size_mismatch_padding.right = 4 * scale; pane.size_mismatch_padding.bottom = 2 * scale;
+        NSRect frame = command_blocks_frame(view, &pane, bounds, YES, scale);
+        require_true(NSEqualRects(frame, NSMakeRect(23, 24, 722, 289)),
+            "cover frame includes all four padding and compensatory edges but excludes outer spaces at either scale");
+        require_true(view->text_left == 22 && view->text_top == 13,
+            "expanded cover retains the terminal text origin in points");
+        frame = command_blocks_frame(view, &pane, bounds, NO, scale);
+        require_true(NSEqualRects(frame, NSMakeRect(23, 81, 722, 289)),
+            "unflipped content uses the same padded pane bounds");
+        frame = command_blocks_frame(view, &pane, NSMakeRect(0, 0, 730, 300), YES, scale);
+        require_true(NSMaxX(frame) == 730 && NSMaxY(frame) == 300,
+            "cover clips padding to the content view rather than overflowing into other UI");
+    }
+    reset_fixture(view);
+    pane.render_data.geometry = (WindowGeometry){.left = 22, .top = 13, .right = 740, .bottom = 293};
+    pane.padding.left = 20; pane.padding.top = 10; pane.padding.right = 16; pane.padding.bottom = 23;
+    pane.size_mismatch_padding.left = 2; pane.size_mismatch_padding.top = 3;
+    pane.size_mismatch_padding.right = 4; pane.size_mismatch_padding.bottom = 4;
+    view.frame = command_blocks_frame(view, &pane, view.bounds, YES, 1);
+    fixture_screen.lines = 14;
+    [view refresh:&fixture_screen scale:1];
+    [view activateRow:4 screen:&fixture_screen];
+    require_true(NSMinY(view->selection_rect) == 93 && NSMaxY(view->selection_rect) == 173 &&
+        NSMinY(view->markers[1].frame) == 93, "padding shifts markers and selection together without changing row height");
+    click(view, NSMakePoint(100, 94), 1, 0);
+    require_true(!view->has_selection, "click at padded text origin resolves the visible selected prompt");
+    click(view, NSMakePoint(100, 85), 1, 0);
+    require_true(view->has_selection && view->selected_start == -4,
+        "click above padded prompt boundary still selects the preceding block");
+    require_true(NSMinY(view->selection_rect) == 0, "first visible selected block includes top padding");
+    click(view, NSMakePoint(100, 319), 1, 0);
+    require_true(view->selected_start == fixture_end && NSMaxY(view->selection_rect) == 320,
+        "bottom padding clicks select editable prompt and leave its entire blank area uncovered");
+    [view activateRow:4 screen:&fixture_screen];
+    NSBitmapImageRep *bitmap = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:760 pixelsHigh:320
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0] autorelease];
+    memset(bitmap.bitmapData, 0, bitmap.bytesPerRow * bitmap.pixelsHigh);
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
+    NSAffineTransform *flip = [NSAffineTransform transform];
+    [flip translateXBy:0 yBy:320]; [flip scaleXBy:1 yBy:-1]; [flip concat];
+    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{ [view drawRect:view.bounds]; }];
+    [NSGraphicsContext restoreGraphicsState];
+    for (int y = 0; y < 320; ++y) {
+        if (abs(y - 93) <= 1 || abs(y - 173) <= 1) continue;
+        BOOL covered = y < 93 || y >= 173;
+        for (int x = 0; x < 760; ++x)
+            require_true(([bitmap colorAtX:x y:y].alphaComponent > 0.01) == covered,
+                "every nonselected pixel including gutter and all padding is covered; selected pixels remain clear");
+    }
+    NSString *prefix = @"/tmp/command-blocks-padded-cover";
+    render(view, 760, NO, [prefix stringByAppendingString:@"-dark.png"]);
+    render(view, 760, YES, [prefix stringByAppendingString:@"-light.png"]);
+    global_state.opts.pixel_scroll = true;
+    fixture_screen.scrolled_by = 4; fixture_screen.pixel_scroll_offset_y = 8;
+    [view refresh:&fixture_screen scale:1];
+    [view activateRow:0 screen:&fixture_screen];
+    require_true(NSMinY(view->selection_rect) == 21, "partial scroll boundary includes top padding and pixel offset");
+    click(view, NSMakePoint(100, 20), 1, 0);
+    require_true(view->selected_y == -1 && NSMinY(view->selection_rect) == 0 && NSMaxY(view->selection_rect) == 21,
+        "top padding and partial row belong to the clipped historical block");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         method_setImplementation(class_getClassMethod(NSApplication.class, @selector(sharedApplication)), (IMP)forbidden_application);
@@ -785,6 +859,7 @@ int main(int argc, const char **argv) {
         probe_geometry(view);
         probe_settings(view);
 
+        probe_padded_cover(view);
         reset_fixture(view);
         [view activateRow:4 screen:&fixture_screen];
         NSString *prefix = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"/tmp/command-blocks-native";

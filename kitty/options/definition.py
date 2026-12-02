@@ -2142,7 +2142,7 @@ untouched. Set to zero (the default) for no limit.
 opt(
     'window_zoom_animation',
     'spring',
-    choices=('spring', 'smooth', 'reveal', 'focus'),
+    choices=('spring', 'smooth', 'reveal', 'focus', 'slide', 'cascade', 'elastic'),
     ctype='window_zoom_animation',
     long_text="""
 macOS: Animation used when entering or leaving the stack layout (Zoom).
@@ -2151,8 +2151,15 @@ macOS: Animation used when entering or leaving the stack layout (Zoom).
 :code:`reveal` keeps the final pane contents stationary while its clipping
 bounds expand or contract. :code:`focus` smoothly expands or contracts the
 focused pane while the other panes fade out or in.
+:code:`slide` expands and moves the focused pane while the other panes slide
+outward on entry and back into place on exit. :code:`cascade` slides and fades
+the other panes with a distance-based stagger, completing every pane's motion
+within the configured duration. :code:`elastic` stretches the pane bounds
+horizontally and vertically out of phase with a light rebound, without
+stretching their contents.
 
-Text and images keep their original pixel size in every style. The duration
+Text and images keep their original pixels, without scaling or rotation, in
+every style. The zoomed pane stays in front through entry and exit. The duration
 is controlled by :opt:`window_jelly_duration`; rebound options only affect
 :code:`spring`. Other layout changes continue to use spring transitions.
 Reloading the configuration changes the style for the next Zoom transition.

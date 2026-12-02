@@ -1194,18 +1194,25 @@ render_prepared_os_window_content(
     for (unsigned int i = 0; i < tab->num_windows; i++) {
         if (tab->windows[i].visible) num_of_visible_windows++;
     }
+    unsigned foreground = tab->num_windows;
+    if (os_window->pane_animation.active) for (unsigned i = 0; i < tab->num_windows; i++) {
+        if (tab->windows[i].id == os_window->pane_animation.foreground_id) { foreground = i; break; }
+    }
     for (unsigned int i = 0; i < tab->num_windows; i++) {
-        Window *w = tab->windows + i;
+        unsigned index = foreground == tab->num_windows ? i :
+            (i == tab->num_windows - 1 ? foreground : i >= foreground ? i + 1 : i);
+        Window *w = tab->windows + index;
         if (w->visible && WD.screen) {
-            bool is_active_window = i == tab->active_window;
+            bool is_active_window = index == tab->active_window;
             if (is_active_window) active_window = w;
-            if (partial && !w->animation_content_dirty) continue;
+            if (partial && !w->animation_content_dirty &&
+                !(index == foreground && os_window->pane_animation.overlapping_content)) continue;
             draw_cells(&WD, os_window, is_active_window, false, num_of_visible_windows == 1, w, NULL, now);
             if (WD.screen->start_visual_bell_at | WD.screen->start_drag_overlay_at) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
             if (OPT(progress_bar) != PROGRESS_BAR_HIDDEN && WD.screen->progress_state == PROGRESS_STATE_INDETERMINATE) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
             WindowRenderData *trd = &w->window_title_render_data;
             if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top)
-                draw_cells(trd, os_window, i == tab->active_window, true, false, NULL, w, now);
+                draw_cells(trd, os_window, is_active_window, true, false, NULL, w, now);
         }
     }
     if (!partial) draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);

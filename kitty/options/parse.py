@@ -1698,7 +1698,7 @@ class Parser:
             raise ValueError(f"The value {val} is not a valid choice for window_zoom_animation")
         ans["window_zoom_animation"] = val
 
-    choices_for_window_zoom_animation = frozenset(('spring', 'smooth', 'reveal', 'focus'))
+    choices_for_window_zoom_animation = frozenset(('spring', 'smooth', 'reveal', 'focus', 'slide', 'cascade', 'elastic'))
 
     def x11_hide_window_decorations(self, val: str, ans: dict[str, typing.Any]) -> None:
         deprecated_hide_window_decorations_aliases('x11_hide_window_decorations', val, ans)

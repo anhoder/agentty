@@ -353,6 +353,7 @@ position_search_overlay(OSWindow *osw) {
     NSWindow *window = glfwGetCocoaWindow(osw->handle);
     NSDictionary<NSNumber *, KittySearchOverlay *> *overlays = search_overlays_for_window(window);
     for (KittySearchOverlay *overlay in overlays.objectEnumerator) {
+        if (osw->pane_animation.active) { overlay.hidden = YES; continue; }
         Window *pane = NULL;
         if (osw->active_tab < osw->num_tabs) {
             Tab *tab = osw->tabs + osw->active_tab;
@@ -578,54 +579,87 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
     bool stack_layout = strcmp(tab->layout_name, "stack") == 0;
     bool zoom_changed = compatible && a->stack_layout != stack_layout;
     bool was_active = a->active;
+    bool previous_content = a->active && a->content_valid;
     if (!enabled || !compatible || at - a->started_at >= a->duration) a->active = false;
-    if (!a->active) a->content_valid = false;
+    if (!a->active) {
+        a->content_valid = false;
+        a->capture_previous = a->capture_content = false;
+    }
+    uint64_t active_id = tab->active_window < tab->num_windows ? tab->windows[tab->active_window].id : 0;
+    // Retain the Zoom owner through the entire exit, even if focus or layout
+    // targets change. Switching panes inside Zoom selects a new owner.
+    if (!compatible || stack_layout || (!a->active && !zoom_changed))
+        a->zoomed_id = stack_layout ? active_id : 0;
     size_t visible = 0;
-    bool changed = false;
+    bool changed = false, zoomed_visible = false;
     for (unsigned i = 0; i < tab->num_windows; i++) {
         Window *w = tab->windows + i;
         if (!w->visible || !w->render_data.screen) continue;
+        if (w->id == a->zoomed_id) zoomed_visible = true;
         PaneAnimationRect rect = pane_animation_rect(w);
-        if (visible >= a->count || a->frames[visible].id != w->id || !pane_animation_rect_equal(a->frames[visible].target, rect)) changed = true;
+        if (visible >= a->live_count || a->frames[visible].id != w->id || !pane_animation_rect_equal(a->frames[visible].target, rect)) changed = true;
         visible++;
     }
-    changed |= visible != a->count;
+    if (!zoomed_visible) a->zoomed_id = 0;
+    changed |= visible != a->live_count;
     changed |= zoom_changed;
     if (changed || !compatible) {
         a->content_valid = false;
         // Reuse two geometry arrays so retargeting never overwrites an old frame
         // before another pane has sampled its current presentation position.
-        if (visible > a->capacity) {
-            a->capacity = MAX(visible, a->capacity * 2);
+        size_t required = visible + a->count;
+        if (required > a->capacity) {
+            a->capacity = MAX(required, a->capacity * 2);
             a->next_frames = realloc(a->next_frames, a->capacity * sizeof(*a->next_frames));
             a->frames = realloc(a->frames, a->capacity * sizeof(*a->frames));
             if (!a->frames || !a->next_frames) fatal("Out of memory storing pane animation geometry");
         }
         size_t n = 0;
         bool animate = enabled && compatible && a->count && visible;
-        PaneAnimationStyle style = zoom_changed ? OPT(window_zoom_animation) : PANE_ANIMATION_SPRING;
-        // Capture the displayed frame once, before the final layout overwrites
-        // the live content attachment. Retargeting captures the current view.
+        PaneAnimationStyle style = zoom_changed ? OPT(window_zoom_animation) :
+            (a->active && a->zoomed_id ? a->style : PANE_ANIMATION_SPRING);
+        bool siblings = animate && (style == PANE_ANIMATION_SLIDE || style == PANE_ANIMATION_CASCADE);
+        uint64_t foreground = a->zoomed_id ? a->zoomed_id : active_id;
+        PaneAnimationRect origin = {0};
+        for (size_t j = 0; j < a->count; j++) if (a->frames[j].id == foreground) {
+            origin = a->frames[j].target;
+            break;
+        }
+        if (!stack_layout) for (unsigned i = 0; i < tab->num_windows; i++) {
+            if (tab->windows[i].id == foreground) { origin = pane_animation_rect(tab->windows + i); break; }
+        }
+        // Snapshot departing siblings only; live foreground content still
+        // refreshes every tick. Retargeting reuses an existing ghost snapshot.
         a->capture_previous = animate && style == PANE_ANIMATION_FOCUS;
+        a->capture_content = false;
         double scale = MAX(1., [(NSWindow *)glfwGetCocoaWindow(osw->handle) backingScaleFactor]);
         for (unsigned i = 0; i < tab->num_windows; i++) {
             Window *w = tab->windows + i;
             if (!w->visible || !w->render_data.screen) continue;
             PaneAnimationRect rect = pane_animation_rect(w), start = rect;
             bool existed = false;
+            double opacity = 1.;
             if (animate) {
                 for (size_t j = 0; j < a->count; j++) {
                     if (a->frames[j].id == w->id) {
+                        if (a->frames[j].retiring && !a->active) continue;
                         start = a->active ? pane_animation_sample(a->frames + j, at - a->started_at, a->duration) : a->frames[j].target;
+                        opacity = a->active ? pane_animation_alpha(a->frames + j, at - a->started_at, a->duration) :
+                            pane_animation_alpha(a->frames + j, a->duration, a->duration);
                         existed = true;
                         break;
                     }
                 }
                 if (!existed) {
-                    start.x += rect.width * 0.04;
-                    start.y += rect.height * 0.04;
-                    start.width *= 0.92;
-                    start.height *= 0.92;
+                    if (siblings && w->id != foreground) {
+                        start = pane_animation_slide_rect(rect, origin, osw->viewport_width, osw->viewport_height);
+                        opacity = style == PANE_ANIMATION_CASCADE ? 0. : 1.;
+                    } else {
+                        start.x += rect.width * 0.04;
+                        start.y += rect.height * 0.04;
+                        start.width *= 0.92;
+                        start.height *= 0.92;
+                    }
                 }
             }
             double bounce = OPT(window_jelly_bounce), maximum = OPT(window_jelly_bounce_max) * scale;
@@ -634,15 +668,49 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
             a->next_frames[n++] = (PaneAnimationFrame){
                 .id = w->id, .from = start, .target = rect,
                 .style = style,
+                .delay = siblings && style == PANE_ANIMATION_CASCADE && w->id != foreground ?
+                    pane_animation_stagger(rect, origin, osw->viewport_width, osw->viewport_height) : 0.,
+                .fade = siblings && style == PANE_ANIMATION_CASCADE && w->id != foreground,
+                .alpha_from = opacity, .alpha_to = 1.,
                 .position_spring = pane_animation_spring(MAX(pane_animation_damping(dx, bounce, maximum), pane_animation_damping(dy, bounce, maximum))),
                 .size_spring = pane_animation_spring(MAX(pane_animation_damping(fabs(rect.width - start.width), bounce, maximum),
                                                        pane_animation_damping(fabs(rect.height - start.height), bounce, maximum))),
             };
         }
+        if (siblings && stack_layout) {
+            bool new_departures = false;
+            for (size_t j = 0; j < a->live_count; j++) {
+                bool present = false;
+                for (size_t k = 0; k < visible; k++) if (a->frames[j].id == a->next_frames[k].id) { present = true; break; }
+                if (!present) new_departures = true;
+            }
+            a->capture_previous |= new_departures;
+            a->capture_content = new_departures && previous_content;
+            for (size_t j = 0; j < a->count; j++) {
+                const PaneAnimationFrame *old = a->frames + j;
+                bool present = false;
+                for (size_t k = 0; k < visible; k++) if (old->id == a->next_frames[k].id) { present = true; break; }
+                if (present || (old->retiring && (!a->active || new_departures))) continue;
+                PaneAnimationRect start = a->active ? pane_animation_sample(old, at - a->started_at, a->duration) : old->target;
+                PaneAnimationFrame ghost = *old;
+                ghost.source = old->retiring ? old->source : (previous_content ? old->target : start);
+                ghost.from = start;
+                ghost.target = pane_animation_slide_rect(start, origin, osw->viewport_width, osw->viewport_height);
+                ghost.retiring = true;
+                ghost.style = style;
+                ghost.delay = style == PANE_ANIMATION_CASCADE ?
+                    pane_animation_stagger(start, origin, osw->viewport_width, osw->viewport_height) : 0.;
+                ghost.alpha_from = a->active ? pane_animation_alpha(old, at - a->started_at, a->duration) : 1.;
+                ghost.alpha_to = 0.;
+                ghost.fade = style == PANE_ANIMATION_CASCADE;
+                a->next_frames[n++] = ghost;
+            }
+        }
         PaneAnimationFrame *previous = a->frames;
         a->frames = a->next_frames;
         a->next_frames = previous;
-        a->count = visible;
+        a->count = n;
+        a->live_count = visible;
         a->overlapping_content = false;
         for (size_t i = 0; i < visible; i++) {
             PaneAnimationRect r = a->frames[i].target;
@@ -652,9 +720,9 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
                     a->overlapping_content = true;
             }
         }
-        // Establish stacking before the first frame, including when leaving
-        // stack/zoom. Keep it stable if focus changes during the transition.
-        a->foreground_id = tab->active_window < tab->num_windows ? tab->windows[tab->active_window].id : 0;
+        // Establish stacking before the first frame; retargeting must not let
+        // another pane cover the Zoom owner's content or borders on exit.
+        a->foreground_id = a->zoomed_id ? a->zoomed_id : active_id;
         a->active = animate;
         a->style = style;
         a->stack_layout = stack_layout;
@@ -665,8 +733,8 @@ cocoa_prepare_pane_animation(void *ptr, monotonic_t now) {
         a->height = osw->viewport_height;
     }
     // Shrink only after all old presentation frames have been sampled.
-    if (a->capacity > MAX((size_t)64, visible * 4)) {
-        a->capacity = MAX((size_t)1, visible * 2);
+    if (a->capacity > MAX((size_t)64, a->count * 4)) {
+        a->capacity = MAX((size_t)1, a->count * 2);
         a->next_frames = realloc(a->next_frames, a->capacity * sizeof(*a->next_frames));
         a->frames = realloc(a->frames, a->capacity * sizeof(*a->frames));
         if (!a->frames || !a->next_frames) fatal("Out of memory storing pane animation geometry");
