@@ -292,6 +292,8 @@ class TestPaneSwitcherNative(BaseTest):
     def test_probe_never_uses_python_flags_with_kitty_launcher(self):
         from types import SimpleNamespace
 
+        # This test guards command construction, not source extraction; frozen
+        # builds carry no .m sources to read.
         for frozen, embedded in ((False, True), (True, True), (False, False)):
             with self.subTest(frozen=frozen, embedded=embedded), \
                     patch.object(sys, 'frozen', frozen, create=True), \
@@ -299,6 +301,7 @@ class TestPaneSwitcherNative(BaseTest):
                     patch.object(sys, 'executable', '/fixture/kitty' if embedded else '/fixture/python'), \
                     patch.object(self, 'cmd_to_run_python_code', side_effect=lambda code: ['/fixture/kitty', '+runpy', code]), \
                     patch('kitty_tests.pane_switcher_native.shutil.which', return_value='/fixture/clang'), \
+                    patch('kitty_tests.pane_switcher_native.native_probe_source', return_value='/* fixture */'), \
                     patch('kitty_tests.pane_switcher_native.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as run:
                 self.test_spatial_model_rendering_and_lifetime()
                 command = run.call_args.args[0]
