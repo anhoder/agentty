@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kitty.constants import is_macos, kitty_base_dir
 
@@ -288,6 +289,22 @@ int main(void) { @autoreleasepool {
 
 @unittest.skipUnless(is_macos, 'Native pane switcher requires macOS')
 class TestPaneSwitcherNative(BaseTest):
+    def test_probe_never_uses_python_flags_with_kitty_launcher(self):
+        from types import SimpleNamespace
+
+        for frozen, embedded in ((False, True), (True, True), (False, False)):
+            with self.subTest(frozen=frozen, embedded=embedded), \
+                    patch.object(sys, 'frozen', frozen, create=True), \
+                    patch.object(sys, 'kitty_run_data', {} if embedded else None, create=True), \
+                    patch.object(sys, 'executable', '/fixture/kitty' if embedded else '/fixture/python'), \
+                    patch.object(self, 'cmd_to_run_python_code', side_effect=lambda code: ['/fixture/kitty', '+runpy', code]), \
+                    patch('kitty_tests.pane_switcher_native.shutil.which', return_value='/fixture/clang'), \
+                    patch('kitty_tests.pane_switcher_native.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as run:
+                self.test_spatial_model_rendering_and_lifetime()
+                command = run.call_args.args[0]
+                # Guard the process-launch boundary: -c on kitty starts the GUI.
+                self.ae(command[:2], ['/fixture/kitty', '+runpy'] if embedded else ['/fixture/python', '-c'])
+
     def test_spatial_model_rendering_and_lifetime(self):
         if not shutil.which('clang'):
             self.skipTest('Native pane switcher probe requires clang')
@@ -309,6 +326,8 @@ class TestPaneSwitcherNative(BaseTest):
             home.mkdir()
             env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CONFIG_HOME=str(home))
             code = f'import ctypes; raise SystemExit(ctypes.CDLL({str(executable)!r}).run_probe())'
-            command = self.cmd_to_run_python_code(code) if getattr(sys, 'frozen', False) else [sys.executable, '-c', code]
+            # Source launchers are embedded Python too, but set sys.frozen=False.
+            embedded = getattr(sys, 'kitty_run_data', None) is not None or getattr(sys, 'frozen', False)
+            command = self.cmd_to_run_python_code(code) if embedded else [sys.executable, '-c', code]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
             self.ae(result.returncode, 0, result.stdout + result.stderr)
