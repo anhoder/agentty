@@ -2308,6 +2308,8 @@ class Boss:
             set_agents_sidebar_focus(os_window_id, False)
             if (target_os_window_id := self.set_active_window(window, switch_os_window_if_needed=True)) is not None:
                 set_agents_sidebar_focus(target_os_window_id, False)
+                if self.agent_tracker.mark_seen(window_id, explicit=True):
+                    self.flush_agent_sidebar_updates()
         elif command == 'diagnostics':
             set_agents_sidebar_focus(os_window_id, False)
             from .agent_diagnostics import show_agent_diagnostics

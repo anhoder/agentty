@@ -502,11 +502,56 @@ class AgentTracker:
         self.pending_idle_since: dict[int, float] = {}
         # Windows whose turn finished while the user was looking elsewhere.
         self.unseen_done: set[int] = set()
+        # Manual unread survives the current focus until a new selection event.
+        self.manual_unseen_done: set[int] = set()
         self.event_seq = 0
         self.events: deque[dict[str, Any]] = deque(maxlen=256)
         self.identities: dict[int, tuple[Any, ...]] = {}
         self.generations: dict[int, int] = {}
         self.detection_cache: dict[int, tuple[Any, Screen]] = {}
+        self.restored_states: dict[int, dict[str, Any]] = {}
+        self.restored_focus_pending: set[int] = set()
+
+    def serialize_state(self, window: Any, agent: str) -> dict[str, Any] | None:
+        """Persist presentation, not process IDs or execution evidence."""
+        snapshot = self.snapshot_for(window.id)
+        reference = session_ref_of_window(window, agent)
+        if snapshot is None:
+            snapshot = self.observe(window)
+        if window.id in self.restored_states:
+            restored = self.restored_states[window.id]
+            if restored['agent'] == agent and restored['session_id'] == reference:
+                return {**restored, 'state': snapshot.state.value if snapshot is not None else restored['state'],
+                        'unread': window.id in self.unseen_done,
+                        'manual_unread': restored['manual_unread'] and window.id in self.manual_unseen_done}
+        if self.identities.get(window.id) != agent_identity(window):
+            return None
+        if snapshot is None or snapshot.agent != agent or snapshot.session_id != reference:
+            return None
+        return {'agent': agent, 'session_id': reference, 'state': snapshot.state.value,
+                'unread': window.id in self.unseen_done, 'manual_unread': window.id in self.manual_unseen_done}
+
+    def restore_state(self, window: Any, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        agent, reference = data.get('agent'), data.get('session_id')
+        if not isinstance(agent, str) or not reference or reference != session_ref_of_window(window, agent):
+            return
+        try:
+            state = AgentState(data.get('state'))
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data.get('unread'), bool) or not isinstance(data.get('manual_unread'), bool):
+            return
+        self.restored_states[window.id] = dict(data)
+        self.snapshots[window.id] = AgentSnapshot(window.id, agent, state, window.title, window.cwd_of_child or window.child.cwd, reference)
+        if data['unread']:
+            self.unseen_done.add(window.id)
+            # Startup focus is not an explicit acknowledgement of restored unread.
+            self.manual_unseen_done.add(window.id)
+            if window.is_focused:
+                self.restored_focus_pending.add(window.id)
+        self.mark_dirty(window.id)
 
     def observe(self, window: Any) -> AgentSnapshot | None:
         from .child import cached_process_data
@@ -598,6 +643,26 @@ class AgentTracker:
     def _refresh_window(self, window: Any, now: float | None = None) -> bool:
         processes = window.child.foreground_processes
         identity = agent_identity(window, processes)
+        restored = self.restored_states.get(window.id)
+        if restored is not None:
+            agent = restored['agent']
+            if session_ref_of_window(window, agent) != restored['session_id'] or (identity[0] is not None and identity[0] != agent):
+                self.restored_states.pop(window.id)
+            elif identity[0] is None:
+                if not (getattr(window, 'child_is_launched', False) and getattr(window, 'at_prompt', False)):
+                    return False
+                self.restored_states.pop(window.id)
+            else:
+                current, visible_idle = self.live_snapshot(window, processes=processes)
+                reported = _reported_state(window.program_status.as_list(), restored['session_id'], agent)
+                if current is not None and current.state is AgentState.idle and not visible_idle and reported is None:
+                    return False
+                self.restored_states.pop(window.id)
+                self.identities[window.id] = identity
+                if window.id not in self.unseen_done:
+                    # Restarting is not a newly finished turn.
+                    self.snapshots.pop(window.id, None)
+                self.generations[window.id] = self.generations.get(window.id, 0) + 1
         if self.identities.get(window.id) != identity:
             self.identities[window.id] = identity
             self.generations[window.id] = self.generations.get(window.id, 0) + 1
@@ -605,6 +670,8 @@ class AgentTracker:
             self.detection_cache.pop(window.id, None)
             self.pending_idle_since.pop(window.id, None)
             self.unseen_done.discard(window.id)
+            self.manual_unseen_done.discard(window.id)
+            self.restored_focus_pending.discard(window.id)
         previous = self.snapshots.get(window.id)
         previous_state = previous.state if previous is not None else None
         current, visible_idle = self.live_snapshot(window, previous_state, processes)
@@ -616,6 +683,8 @@ class AgentTracker:
         else:
             self.pending_idle_since.pop(window.id, None)
             self.unseen_done.discard(window.id)
+            self.manual_unseen_done.discard(window.id)
+            self.restored_focus_pending.discard(window.id)
         if current is not None and current.state is AgentState.done and not window.is_focused and (previous is None or previous.state is not AgentState.done):
             self.unseen_done.add(window.id)
         self.snapshots[window.id] = current
@@ -649,8 +718,7 @@ class AgentTracker:
         idle there loses the one piece of information the user wants after
         stepping away: this agent finished while you were not watching.
         """
-        if window.is_focused:
-            # Looking at the window is seeing it.
+        if window.is_focused and current.window_id not in self.manual_unseen_done:
             self.unseen_done.discard(current.window_id)
             return current
         if previous.state is AgentState.working and current.state is AgentState.idle:
@@ -666,6 +734,8 @@ class AgentTracker:
             # Started working again, or is now blocked: the completion is no
             # longer the latest thing that happened.
             self.unseen_done.discard(current.window_id)
+            self.manual_unseen_done.discard(current.window_id)
+            self.restored_focus_pending.discard(current.window_id)
         return current
 
     def discard(self, window_id: int) -> None:
@@ -688,6 +758,9 @@ class AgentTracker:
         self.snapshots.pop(window_id, None)
         self.pending_idle_since.pop(window_id, None)
         self.unseen_done.discard(window_id)
+        self.manual_unseen_done.discard(window_id)
+        self.restored_states.pop(window_id, None)
+        self.restored_focus_pending.discard(window_id)
 
     def mark_unseen_done(self, window_id: int) -> bool:
         """Keep an idle agent marked done until the user opens it again."""
@@ -695,9 +768,27 @@ class AgentTracker:
         if snapshot is None or snapshot.state is not AgentState.idle:
             return False
         self.unseen_done.add(window_id)
+        self.manual_unseen_done.add(window_id)
         self.snapshots[window_id] = replace(snapshot, state=AgentState.done)
         self.mark_dirty(window_id)
         return True
+
+    def mark_seen(self, window_id: int, explicit: bool = False) -> bool:
+        """A real focus or explicit selection acknowledges manual unread."""
+        if window_id not in self.manual_unseen_done or (window_id in self.restored_focus_pending and not explicit):
+            return False
+        self.manual_unseen_done.remove(window_id)
+        self.restored_focus_pending.discard(window_id)
+        if window_id in self.restored_states:
+            self.unseen_done.discard(window_id)
+            snapshot = self.snapshots[window_id]
+            if snapshot is not None and snapshot.state is AgentState.done:
+                self.snapshots[window_id] = replace(snapshot, state=AgentState.idle)
+        self.mark_dirty(window_id)
+        return True
+
+    def focus_lost(self, window_id: int) -> None:
+        self.restored_focus_pending.discard(window_id)
 
     def snapshot_for(self, window_id: int) -> AgentSnapshot | None:
         return self.snapshots.get(window_id)

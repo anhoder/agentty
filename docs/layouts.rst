@@ -62,14 +62,23 @@ On macOS, switching panes with :ac:`next_window`, :ac:`previous_window` or
 multiple panes. This also applies when using :ac:`toggle_layout` to zoom into
 the stack layout. :ac:`focus_visible_window` opens the same overview.
 
-Repeat the switching shortcut, press Tab/Shift-Tab, or use the arrow keys to
-select a pane. Release the shortcut's modifiers or click a preview to switch
-and close the overview. For shortcuts without modifiers, releasing the shortcut
-key completes the switch. Enter and Escape are not used. Previews adapt to pane
-proportions and fill their area without stretching; differing proportions crop
-the edges instead of adding blank bars. They show each pane's content when the
-switcher opens, without continuous refresh, OS-window post-processing shaders
-or cursor trails. Other layouts retain their existing focus behavior.
+After zooming from another layout, the overview preserves that layout's pane
+positions and relative sizes. Arrow keys and :ac:`neighboring_window` shortcuts
+select neighbors in the original layout; at an outer edge the selection stays
+in place. Tab/Shift-Tab and next/previous shortcuts cycle through the pane order.
+Tabs that only use Stack retain the regular thumbnail grid.
+The overview grows with the number of panes, up to 1440 by 960 macOS points,
+and always stays within the host window with an outer margin. The Stack-only
+grid scrolls when its previews exceed the available panel height.
+
+Release the shortcut's modifiers or click a preview to switch and close the
+overview, keeping the selected pane zoomed. For shortcuts without modifiers,
+releasing the shortcut key completes the switch. Enter and Escape are not used.
+Spatial previews fit each pane's content without stretching or cropping. The
+Stack-only grid fills the preview area, cropping differing proportions. Previews
+show each pane's content when the switcher opens, without continuous refresh,
+OS-window post-processing shaders or cursor trails. Browsing does not resize
+terminals or change their focus. Other layouts retain their existing focus behavior.
 
 
 The Tall Layout

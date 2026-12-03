@@ -62,6 +62,17 @@ class TestAgentAttention(BaseTest):
         self.assertNotIn(ended.id, boss.agent_tracker.unseen_done)
         self.ae(boss.agent_tracker.snapshot_for(ended.id).state, AgentState.idle)
 
+    def test_attention_reselects_manually_unread_current_agent(self):
+        window = self.window(1, 'π > idle', focused=True)
+        boss = self.boss([window], active=window)
+        boss.agent_tracker.observe(window)
+        self.assertTrue(boss.agent_tracker.mark_unseen_done(window.id))
+        self.ae(boss.agent_tracker.observe(window).state, AgentState.done)
+        with patch('kitty.fast_data_types.set_agents_sidebar_focus'):
+            focus_next_agent(boss)
+        self.ae(boss.agent_tracker.snapshot_for(window.id).state, AgentState.idle)
+        self.assertNotIn(window.id, boss.agent_tracker.unseen_done)
+
     def test_attention_rejects_replaced_session_and_closed_target(self):
         for change in ('session', 'process', 'closed'):
             with self.subTest(change=change):

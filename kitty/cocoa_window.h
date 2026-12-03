@@ -58,10 +58,12 @@ bool cocoa_prepare_pane_animation(void *os_window, monotonic_t now);
 void cocoa_update_search_overlay(void *os_window);
 // Refresh pane-local live command markers after toggling the Screen setting.
 void cocoa_update_command_blocks(id_type os_window_id, id_type window_id);
-// OSWindow pointers, not NSWindow/GLFWwindow pointers. Rows are (window_id, title)
-// pairs for the active stack tab. Opening/cycling never changes pane focus;
-// completion calls boss.pane_switcher_done(tab_id, selected_id), or 0 on cancel.
-bool cocoa_show_pane_switcher(void *os_window, id_type tab_id, PyObject *rows, id_type active_id, int delta);
+// OSWindow pointers, not NSWindow/GLFWwindow pointers. Rows contain a pane ID,
+// title, original-layout bounds normalized by a common canvas scale, and four
+// neighbor IDs (left, top, right, bottom). Zero bounds select the stack grid.
+// Direction is 0 to cycle, or 1=left, 2=top, 3=right, 4=bottom. Completion calls
+// boss.pane_switcher_done(tab_id, selected_id), or 0 on cancel; focus stays put.
+bool cocoa_show_pane_switcher(void *os_window, id_type tab_id, PyObject *rows, id_type active_id, int delta, int direction);
 // Called once per render frame, including after all previews have been supplied,
 // to validate the switcher's lifetime. Zero means no pending preview. A matching
 // set_preview completes that request; zero dimensions mark it unavailable.

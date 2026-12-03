@@ -50,6 +50,7 @@ def activate_attention_agent(boss: 'Boss', window: 'Window', identity: tuple[obj
             from .fast_data_types import set_agents_sidebar_focus
             set_agents_sidebar_focus(target, False)
         # Clear unread only after focus really reached this terminal.
+        boss.agent_tracker.mark_seen(window.id, explicit=True)
         boss.agent_tracker.mark_dirty(window.id)
         boss.flush_agent_sidebar_updates()
         return True

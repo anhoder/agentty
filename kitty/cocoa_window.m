@@ -762,6 +762,8 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     id_type pane_id;
     NSString *title;
     NSImage *image;
+    NSRect bounds;
+    id_type neighbors[4];
     BOOL pending;
 }
 @end
@@ -783,6 +785,8 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     NSMutableArray<KittyPaneSwitcherEntry *> *entries;
     NSUInteger selected, current_index, columns;
     CGFloat tile_width, tile_height;
+    NSRect canvas_bounds;
+    BOOL spatial;
     NSRect panel_rect;
     NSScrollView *scroll_view;
     KittyPaneSwitcherGrid *grid;
@@ -793,11 +797,15 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     int initiating_delta;
     BOOL finished;
 }
+- (BOOL)isContextValid;
 - (BOOL)isValid;
 - (void)finish:(BOOL)confirm;
 - (void)cycle:(NSInteger)delta;
+- (void)move:(int)direction delta:(NSInteger)delta;
+- (void)updateEntries:(NSArray<KittyPaneSwitcherEntry *> *)rows activeID:(id_type)active_id;
 - (void)revealSelection;
 - (NSRect)tileRect:(NSUInteger)index;
+- (NSUInteger)indexAtPoint:(NSPoint)point;
 - (NSEvent *)handleEvent:(NSEvent *)event;
 - (void)windowInvalidated:(NSNotification *)notification;
 @end
@@ -819,13 +827,20 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
         KittyPaneSwitcherEntry *entry = owner->entries[i];
         BOOL selected = i == owner->selected;
         BOOL current = i == owner->current_index;
-        NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(tile, 2, 2) xRadius:8 yRadius:8];
+        if (NSIsEmptyRect(tile)) continue;
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(tile);
+        CGFloat outline_inset = MIN(2, MIN(NSWidth(tile), NSHeight(tile)) / 4);
+        NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(tile, outline_inset, outline_inset) xRadius:8 yRadius:8];
         NSColor *tile_fill = current ? [[NSColor controlAccentColor] colorWithAlphaComponent:0.26] :
             (selected ? [[NSColor selectedControlColor] colorWithAlphaComponent:0.14] : NSColor.controlBackgroundColor);
         [tile_fill setFill];
         [outline fill];
         if (selected) { [NSColor.selectedControlColor setStroke]; outline.lineWidth = 2; [outline stroke]; }
-        NSRect preview = NSMakeRect(tile.origin.x + 10, tile.origin.y + 10, MAX(0, tile.size.width - 20), MAX(0, tile.size.height - 44));
+        CGFloat inset = MIN(10, MIN(NSWidth(tile), NSHeight(tile)) / 4);
+        CGFloat title_height = NSHeight(tile) >= 36 ? 24 : 0;
+        NSRect preview = NSMakeRect(NSMinX(tile) + inset, NSMinY(tile) + inset,
+            MAX(0, NSWidth(tile) - 2 * inset), MAX(0, NSHeight(tile) - 2 * inset - title_height));
         NSBezierPath *preview_path = [NSBezierPath bezierPathWithRoundedRect:preview xRadius:5 yRadius:5];
         NSShadow *preview_shadow = [[[NSShadow alloc] init] autorelease];
         preview_shadow.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.36];
@@ -838,7 +853,8 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
         [NSGraphicsContext restoreGraphicsState];
         if (entry->image && preview.size.width > 0 && preview.size.height > 0) {
             NSSize size = entry->image.size;
-            CGFloat scale = MAX(preview.size.width / size.width, preview.size.height / size.height);
+            CGFloat scale = owner->spatial ? MIN(preview.size.width / size.width, preview.size.height / size.height) :
+                MAX(preview.size.width / size.width, preview.size.height / size.height);
             NSRect target = NSMakeRect(NSMidX(preview) - size.width * scale / 2, NSMidY(preview) - size.height * scale / 2,
                 size.width * scale, size.height * scale);
             [NSGraphicsContext saveGraphicsState];
@@ -846,12 +862,15 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
             [entry->image drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1
                 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
             [NSGraphicsContext restoreGraphicsState];
-        } else {
+        } else if (preview.size.width >= 80 && preview.size.height >= 18) {
+            [NSGraphicsContext saveGraphicsState];
+            [preview_path addClip];
             [(entry->pending ? @"Loading preview…" : @"Preview unavailable") drawInRect:
                 NSMakeRect(preview.origin.x + 4, NSMidY(preview) - 8, MAX(0, preview.size.width - 8), 18) withAttributes:loading_attributes];
+            [NSGraphicsContext restoreGraphicsState];
         }
         CGFloat title_right = NSMaxX(tile) - 12;
-        if (current) {
+        if (current && title_height > 0 && NSWidth(tile) >= 150) {
             NSString *badge_text = @"CURRENT";
             NSDictionary *badge_attributes = @{NSFontAttributeName: [NSFont systemFontOfSize:9 weight:NSFontWeightBold],
                 NSForegroundColorAttributeName: [NSColor alternateSelectedControlTextColor]};
@@ -866,8 +885,9 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
                 badge_text_size.width, badge_text_size.height) withAttributes:badge_attributes];
             title_right = NSMinX(badge) - 8;
         }
-        [entry->title drawInRect:NSMakeRect(tile.origin.x + 12, NSMaxY(tile) - 28, MAX(0, title_right - tile.origin.x - 12), 18)
-            withAttributes:title_attributes];
+        if (title_height > 0) [entry->title drawInRect:NSMakeRect(tile.origin.x + 12, NSMaxY(tile) - 28,
+            MAX(0, title_right - tile.origin.x - 12), 18) withAttributes:title_attributes];
+        [NSGraphicsContext restoreGraphicsState];
     }
 }
 @end
@@ -890,11 +910,16 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     [entries release]; [scroll_view release]; [grid release];
     [super dealloc];
 }
-- (BOOL)isValid {
+- (BOOL)isContextValid {
     OSWindow *osw = os_window_for_id(os_window_id);
     if (finished || !osw || !osw->handle || !hosting_window.isKeyWindow || osw->active_tab >= osw->num_tabs) return NO;
     Tab *tab = osw->tabs + osw->active_tab;
-    if (tab->id != tab_id || strcmp(tab->layout_name, "stack")) return NO;
+    return tab->id == tab_id && strcmp(tab->layout_name, "stack") == 0;
+}
+- (BOOL)isValid {
+    if (![self isContextValid]) return NO;
+    OSWindow *osw = os_window_for_id(os_window_id);
+    Tab *tab = osw->tabs + osw->active_tab;
     for (KittyPaneSwitcherEntry *entry in entries) {
         BOOL found = NO;
         for (unsigned i = 0; i < tab->num_windows; i++) if (tab->windows[i].id == entry->pane_id) { found = YES; break; }
@@ -923,7 +948,49 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
 }
 - (void)windowInvalidated:(NSNotification *)notification { (void)notification; [self finish:NO]; }
 - (NSRect)tileRect:(NSUInteger)index {
+    if (spatial) {
+        NSRect r = entries[index]->bounds;
+        CGFloat scale = MIN(NSWidth(grid.bounds) / NSWidth(canvas_bounds), NSHeight(grid.bounds) / NSHeight(canvas_bounds));
+        return NSMakeRect((NSMinX(r) - NSMinX(canvas_bounds)) * scale + (NSWidth(grid.bounds) - NSWidth(canvas_bounds) * scale) / 2,
+            (NSMinY(r) - NSMinY(canvas_bounds)) * scale, NSWidth(r) * scale, NSHeight(r) * scale);
+    }
     return NSMakeRect((index % columns) * (tile_width + 10), (index / columns) * (tile_height + 10), tile_width, tile_height);
+}
+- (NSUInteger)indexAtPoint:(NSPoint)point {
+    for (NSUInteger i = 0; i < entries.count; i++) if (NSPointInRect(point, [self tileRect:i])) return i;
+    return NSNotFound;
+}
+- (void)updateEntries:(NSArray<KittyPaneSwitcherEntry *> *)rows activeID:(id_type)active_id {
+    id_type highlighted = entries.count ? entries[selected]->pane_id : active_id;
+    NSMutableDictionary *previous = [NSMutableDictionary dictionaryWithCapacity:entries.count];
+    for (KittyPaneSwitcherEntry *entry in entries) previous[@(entry->pane_id)] = entry;
+    selected = current_index = 0;
+    spatial = YES;
+    canvas_bounds = NSZeroRect;
+    BOOL first = YES, found_highlighted = NO;
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        KittyPaneSwitcherEntry *entry = rows[i], *old = previous[@(entry->pane_id)];
+        if (old) { entry->image = [old->image retain]; entry->pending = old->pending; }
+        if (entry->pane_id == active_id) current_index = i;
+        if (entry->pane_id == highlighted) { selected = i; found_highlighted = YES; }
+        if (NSIsEmptyRect(entry->bounds)) spatial = NO;
+        canvas_bounds = first ? entry->bounds : NSUnionRect(canvas_bounds, entry->bounds);
+        first = NO;
+    }
+    if (!found_highlighted) selected = current_index;
+    NSMutableArray *next = [rows mutableCopy];
+    [entries release]; entries = next;
+}
+- (void)move:(int)direction delta:(NSInteger)delta {
+    if (!direction || !spatial) {
+        if (direction) delta = direction == 1 ? -1 : direction == 2 ? -(NSInteger)columns : direction == 3 ? 1 : (NSInteger)columns;
+        [self cycle:delta]; return;
+    }
+    if (![self isValid]) { [self finish:NO]; return; }
+    id_type target = entries[selected]->neighbors[direction - 1];
+    if (target) for (NSUInteger i = 0; i < entries.count; i++) if (entries[i]->pane_id == target) { selected = i; break; }
+    [self revealSelection];
+    self.needsDisplay = YES;
 }
 - (void)revealSelection {
     [grid scrollRectToVisible:[self tileRect:selected]];
@@ -940,30 +1007,41 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     if (finished || !entries.count) return;
     [super layout];
     CGFloat width = MAX(0, NSWidth(self.bounds) - 32), height = MAX(0, NSHeight(self.bounds) - 32);
-    CGFloat panel_width = MIN(960, width), content_width = MAX(1, panel_width - 40);
+    // Grow with pane density, but never beyond 1440 x 960 points or the host.
+    CGFloat density_scale = MIN(1.5, sqrt(MAX(4., (CGFloat)entries.count) / 4.));
+    CGFloat panel_width = MIN(960 * density_scale, width), content_width = MAX(1, panel_width - 40);
+    height = MIN(640 * density_scale, height);
     columns = MIN(entries.count, MAX((NSUInteger)1, (NSUInteger)((content_width + 10) / 210)));
     tile_width = MAX(1, (content_width - 10 * (columns - 1)) / columns);
-    CGFloat aspect = 1.6;
-    OSWindow *osw = os_window_for_id(os_window_id);
-    if (osw && osw->active_tab < osw->num_tabs) {
-        Tab *tab = osw->tabs + osw->active_tab;
-        for (unsigned i = 0; i < tab->num_windows; i++) {
-            Window *pane = tab->windows + i;
-            if (pane->id != entries[0]->pane_id) continue;
-            const WindowGeometry *g = &pane->render_data.geometry;
-            if (g->right > g->left && g->bottom > g->top)
-                aspect = (CGFloat)(g->right - g->left) / (CGFloat)(g->bottom - g->top);
-            break;
+    CGFloat grid_height;
+    scroll_view.hasVerticalScroller = !spatial;
+    if (spatial) {
+        CGFloat scale = MIN(content_width / NSWidth(canvas_bounds), MAX(0, height - 68) / NSHeight(canvas_bounds));
+        grid_height = NSHeight(canvas_bounds) * scale;
+    } else {
+        CGFloat aspect = 1.6;
+        OSWindow *osw = os_window_for_id(os_window_id);
+        if (osw && osw->active_tab < osw->num_tabs) {
+            Tab *tab = osw->tabs + osw->active_tab;
+            for (unsigned i = 0; i < tab->num_windows; i++) {
+                Window *pane = tab->windows + i;
+                if (pane->id != entries[0]->pane_id) continue;
+                const WindowGeometry *g = &pane->render_data.geometry;
+                if (g->right > g->left && g->bottom > g->top)
+                    aspect = (CGFloat)(g->right - g->left) / (CGFloat)(g->bottom - g->top);
+                break;
+            }
         }
+        if (entries[0]->image) aspect = entries[0]->image.size.width / entries[0]->image.size.height;
+        tile_height = MIN(264, MAX(1, tile_width - 20) / aspect + 44);
+        NSUInteger rows = (entries.count + columns - 1) / columns;
+        grid_height = rows * (tile_height + 10) - 10;
     }
-    if (entries[0]->image) aspect = entries[0]->image.size.width / entries[0]->image.size.height;
-    tile_height = MIN(264, MAX(1, tile_width - 20) / aspect + 44);
-    NSUInteger rows = (entries.count + columns - 1) / columns;
-    CGFloat grid_height = rows * (tile_height + 10) - 10;
     CGFloat panel_height = MIN(height, grid_height + 68);
     panel_rect = NSMakeRect((NSWidth(self.bounds) - panel_width) / 2, (NSHeight(self.bounds) - panel_height) / 2, panel_width, panel_height);
     scroll_view.frame = NSMakeRect(panel_rect.origin.x + 20, panel_rect.origin.y + 48, MAX(0, panel_width - 40), MAX(0, panel_height - 68));
-    grid.frame = NSMakeRect(0, 0, content_width, MAX(grid_height, NSHeight(scroll_view.contentView.bounds)));
+    grid.frame = NSMakeRect(0, 0, spatial ? NSWidth(scroll_view.frame) : content_width,
+        MAX(grid_height, NSHeight(scroll_view.contentView.bounds)));
     [self revealSelection];
 }
 - (void)drawRect:(NSRect)dirtyRect {
@@ -999,9 +1077,8 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
     if (event.type == NSEventTypeLeftMouseDown) {
         NSPoint point = [grid convertPoint:event.locationInWindow fromView:nil];
         if (NSPointInRect([scroll_view convertPoint:event.locationInWindow fromView:nil], scroll_view.bounds)) {
-            for (NSUInteger i = 0; i < entries.count; i++) if (NSPointInRect(point, [self tileRect:i])) {
-                selected = i; [self finish:YES]; return nil;
-            }
+            NSUInteger index = [self indexAtPoint:point];
+            if (index != NSNotFound) { selected = index; [self finish:YES]; return nil; }
         }
         if (!NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], panel_rect)) [self finish:YES];
         return nil;
@@ -1012,14 +1089,14 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
         if (key == 53 || key == 36 || key == 76) return nil;
         if ([hosting_window.contentView respondsToSelector:@selector(kittyPaneSwitcherHandleConfiguredKeyEvent:)] &&
             [hosting_window.contentView kittyPaneSwitcherHandleConfiguredKeyEvent:event]) return nil;
+        else if (key == 123) [self move:1 delta:0];
+        else if (key == 124) [self move:3 delta:0];
+        else if (key == 125) [self move:4 delta:0];
+        else if (key == 126) [self move:2 delta:0];
         else if (key == initiating_key) {
             BOOL reversed = shift != ((initiating_modifiers & NSEventModifierFlagShift) != 0);
             [self cycle:reversed ? -(NSInteger)initiating_delta : initiating_delta];
         } else if (key == 48) [self cycle:shift ? -1 : 1];
-        else if (key == 123) [self cycle:-1];
-        else if (key == 124) [self cycle:1];
-        else if (key == 125) [self cycle:(NSInteger)columns];
-        else if (key == 126) [self cycle:-(NSInteger)columns];
         // All other typing is deliberately consumed, never sent to the terminal.
         return nil;
     }
@@ -1028,15 +1105,12 @@ extern bool cocoa_dispatch_pane_switcher_shortcut(void *, const GLFWkeyevent *);
 @end
 
 bool
-cocoa_show_pane_switcher(void *ptr, id_type tab_id, PyObject *rows, id_type active_id, int delta) {
+cocoa_show_pane_switcher(void *ptr, id_type tab_id, PyObject *rows, id_type active_id, int delta, int direction) {
     OSWindow *osw = ptr;
-    if (!osw || !osw->handle || osw->active_tab >= osw->num_tabs) return false;
+    if (!osw || !osw->handle || osw->active_tab >= osw->num_tabs || direction < 0 || direction > 4) return false;
     NSWindow *window = glfwGetCocoaWindow(osw->handle);
     KittyPaneSwitcher *existing = objc_getAssociatedObject(window, kitty_pane_switcher_key);
-    if (existing) {
-        if (existing->tab_id == tab_id && [existing isValid]) { [existing cycle:delta]; return true; }
-        [existing finish:NO];
-    }
+    if (existing && (existing->tab_id != tab_id || ![existing isContextValid])) { [existing finish:NO]; existing = nil; }
     Tab *tab = osw->tabs + osw->active_tab;
     if (tab->id != tab_id || strcmp(tab->layout_name, "stack") || !window.isKeyWindow) return false;
     PyObject *sequence = PySequence_Fast(rows, "Pane switcher rows must be a sequence");
@@ -1046,9 +1120,9 @@ cocoa_show_pane_switcher(void *ptr, id_type tab_id, PyObject *rows, id_type acti
     BOOL valid = YES;
     NSUInteger active_index = NSNotFound;
     for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(sequence); i++) {
-        PyObject *row = PySequence_Fast(PySequence_Fast_GET_ITEM(sequence, i), "Pane switcher row must contain an ID and title");
+        PyObject *row = PySequence_Fast(PySequence_Fast_GET_ITEM(sequence, i), "Pane switcher row must contain an ID, title, bounds and neighbors");
         if (!row) { valid = NO; break; }
-        if (PySequence_Fast_GET_SIZE(row) != 2) { Py_DECREF(row); valid = NO; break; }
+        if (PySequence_Fast_GET_SIZE(row) != 4) { Py_DECREF(row); valid = NO; break; }
         unsigned long long value = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(row, 0));
         Py_ssize_t title_size = 0;
         const char *text = PyUnicode_AsUTF8AndSize(PySequence_Fast_GET_ITEM(row, 1), &title_size);
@@ -1060,16 +1134,35 @@ cocoa_show_pane_switcher(void *ptr, id_type tab_id, PyObject *rows, id_type acti
         KittyPaneSwitcherEntry *entry = [[[KittyPaneSwitcherEntry alloc] init] autorelease];
         entry->pane_id = (id_type)value;
         entry->title = [[NSString alloc] initWithBytes:text length:(NSUInteger)title_size encoding:NSUTF8StringEncoding];
+        PyObject *rect = PySequence_Fast(PySequence_Fast_GET_ITEM(row, 2), "Pane bounds must contain four coordinates");
+        PyObject *neighbors = PySequence_Fast(PySequence_Fast_GET_ITEM(row, 3), "Pane neighbors must contain four IDs");
+        if (!rect || !neighbors || PySequence_Fast_GET_SIZE(rect) != 4 || PySequence_Fast_GET_SIZE(neighbors) != 4) {
+            Py_XDECREF(rect); Py_XDECREF(neighbors); Py_DECREF(row); valid = NO; break;
+        }
+        double coordinates[4];
+        for (unsigned j = 0; j < 4; j++) {
+            coordinates[j] = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(rect, j));
+            entry->neighbors[j] = PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(neighbors, j));
+            if (!isfinite(coordinates[j]) || coordinates[j] < 0 || coordinates[j] > 1) valid = NO;
+        }
+        entry->bounds = NSMakeRect(coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
+        Py_DECREF(rect); Py_DECREF(neighbors);
+        if (PyErr_Occurred() || !valid) { Py_DECREF(row); valid = NO; break; }
         entry->pending = YES;
         if (value == active_id) active_index = entries.count;
         [entries addObject:entry]; [seen addObject:@(value)];
         Py_DECREF(row);
     }
     Py_DECREF(sequence);
-    if (!valid || !entries.count || active_index == NSNotFound) return false;
+    if (!valid || !entries.count || active_index == NSNotFound) { if (existing) [existing finish:NO]; return false; }
+    if (existing) {
+        [existing updateEntries:entries activeID:active_id];
+        [existing layout]; [existing move:direction delta:delta];
+        return true;
+    }
     KittyPaneSwitcher *switcher = [[[KittyPaneSwitcher alloc] initWithFrame:window.contentView.bounds] autorelease];
     switcher->os_window_id = osw->id; switcher->tab_id = tab_id; switcher->hosting_window = window;
-    switcher->entries = [entries mutableCopy]; switcher->selected = active_index; switcher->current_index = active_index; switcher->columns = 1;
+    [switcher updateEntries:entries activeID:active_id]; switcher->columns = 1;
     switcher->initiating_delta = delta ? delta : 1;
     NSEvent *event = objc_getAssociatedObject(window, NSSelectorFromString(@"kittyPaneSwitcherInitiatingEvent"));
     if (!event) event = NSApp.currentEvent;
@@ -1094,7 +1187,7 @@ cocoa_show_pane_switcher(void *ptr, id_type tab_id, PyObject *rows, id_type acti
     [switcher addSubview:switcher->scroll_view];
     [window.contentView addSubview:switcher positioned:NSWindowAbove relativeTo:nil];
     objc_setAssociatedObject(window, kitty_pane_switcher_key, switcher, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [switcher layout]; [switcher cycle:delta];
+    [switcher layout]; [switcher move:direction delta:delta];
     // MRC __block captures do not retain: remove the monitor before dropping owners.
     __block KittyPaneSwitcher *monitored_switcher = switcher;
     void (^modifiers_changed)(NSEvent *) = ^(NSEvent *incoming) {
@@ -1153,7 +1246,7 @@ cocoa_pane_switcher_set_preview(void *ptr, id_type window_id, const unsigned cha
             }
             [bitmap release];
         }
-        [switcher layout];
+        if (!switcher->spatial) [switcher layout];
         switcher->grid.needsDisplay = YES;
         return;
     }

@@ -338,9 +338,12 @@ The periodic saves leave out the scrollback, as serializing it repeatedly is
 expensive; only the save when kitty exits includes it.
 
 The saved session also restores the macOS Agents sidebar visibility, width and
-collapsed group state when the sidebar is enabled. Agent activity is detected
-again after the restored processes start; transient hover and animation state is
-not saved.
+collapsed group state when the sidebar is enabled. Resumed Agent conversations
+retain their saved status and unread marks while starting up. Startup selection
+does not acknowledge an unread mark; select or focus that Agent again to read it.
+Once the resumed Agent provides fresh status evidence, it replaces the saved
+presentation state. Saved activity is not proof that a task is still running or
+has succeeded. Transient hover and animation state is not saved.
 
 The newest available backup is restored when kitty is started without
 :option:`kitty --session` or a command to run. Programs that were running in

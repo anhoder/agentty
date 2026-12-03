@@ -9,6 +9,20 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- macOS: Grow the Switch pane overview with pane count, capped at 1440 by 960
+  points and the host window's available space.
+
+- Sessions: Save and restore Agent states and unread marks for resumed agent
+  conversations. Startup selection does not acknowledge restored unread marks;
+  fresh runtime evidence replaces the saved presentation state.
+
+- Agents: Keep a manually marked unread agent unread even while it remains
+  selected. Clear the mark only when it is focused or explicitly selected again.
+
+- macOS: Preserve the original layout's pane positions and proportions in the
+  Zoom pane switcher, with directional navigation matching that layout. Keep
+  panes zoomed after selection without resizing terminals while browsing.
+
 - macOS: Keep the Zoom pane above siblings while rendering both source content
   and animation frames. Temporarily hide native search and command controls
   during pane transitions, keeping text, images and borders sharp throughout.

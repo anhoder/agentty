@@ -124,6 +124,7 @@ class TestLayout(BaseTest):
         tab = windows.tab_mem
         tab.id = 91
         tab.os_window_id = 17
+        tab._last_used_layout = None
         manager = SimpleNamespace(active_tab=tab)
         tab.tab_manager_ref = lambda: manager
         tab.set_active_window = lambda w: windows.set_active_window_group_for(w)

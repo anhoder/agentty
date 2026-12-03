@@ -69,6 +69,7 @@ from .fast_data_types import (
 from .launch_wrapper import LaunchRequest, user_launch_request
 from .layout.base import DragOverlayMode, Layout
 from .layout.interface import all_layouts, create_layout_object_for, evict_cached_layouts
+from .layout.preview import pane_switcher_rows
 from .layout.splits import Splits
 from .progress import ProgressState
 from .tab_bar import TabBar, TabBarData, WindowDropTarget, tab_title_for_os_window
@@ -431,6 +432,7 @@ class Tab:  # {{{
         active_window_id = 0
         did_focus_matching_spec = False
         first_window_id = 0
+        restored_agents: list[tuple[Window, dict[str, Any]]] = []
         for i, window in enumerate(session_tab.windows):
             spec = window.launch_spec
             launched_window: Window | None = None
@@ -460,6 +462,8 @@ class Tab:  # {{{
                         cmd, hold = window.pre_resume_command
                         launched_window.creation_spec = launched_window.creation_spec._replace(cmd=list(cmd), hold=hold)
             if launched_window is not None:
+                if window.agent_state is not None:
+                    restored_agents.append((launched_window, window.agent_state))
                 if window.font_size_override is not None:
                     from .fast_data_types import set_window_font_size
 
@@ -497,6 +501,9 @@ class Tab:  # {{{
             self.windows.set_active_window_group_for(active_window_id)
         if session_tab.layout_state:
             self.unserialize_layout_state_from_session(session_tab.layout_state)
+        # Apply after startup's pane selection, which is not a user acknowledgement.
+        for restored_window, state in restored_agents:
+            boss.agent_tracker.restore_state(restored_window, state)
 
     def unserialize_layout_state_from_session(self, layout_state: dict[str, Any]) -> None:
         self.current_layout.unserialize(layout_state, self.windows)
@@ -1432,19 +1439,18 @@ class Tab:  # {{{
     def tenth_window(self) -> None:
         self.nth_window(9)
 
-    def _show_pane_switcher(self, delta: int = 0) -> bool:
+    def _show_pane_switcher(self, delta: int = 0, direction: EdgeLiteral | None = None) -> bool:
         if not is_macos or self.current_layout.name != 'stack':
             return False
-        rows = []
-        for group in self.windows.iter_all_layoutable_groups():
-            if window := self.windows.window_for_id(group.active_window_id):
-                rows.append((window.id, window.title))
+        layout = self.create_layout_object(self._last_used_layout) if self._last_used_layout else None
+        rows = pane_switcher_rows(self.windows, layout)
         if len(rows) < 2:
             return False
         from .fast_data_types import cocoa_show_pane_switcher
 
         active_id = self.active_window.id if self.active_window else 0
-        return cocoa_show_pane_switcher(self.os_window_id, self.id, rows, active_id, delta)
+        edge = ('left', 'top', 'right', 'bottom').index(direction) + 1 if direction else 0
+        return cocoa_show_pane_switcher(self.os_window_id, self.id, rows, active_id, delta, edge)
 
     def _next_window(self, delta: int = 1) -> None:
         if len(self.windows) > 1:
@@ -1500,7 +1506,7 @@ class Tab:  # {{{
         """,
     )
     def neighboring_window(self, which: EdgeLiteral) -> None:
-        if self._show_pane_switcher(-1 if which in ('left', 'top') else 1):
+        if self._show_pane_switcher(direction=which):
             return
         neighbor = self.neighboring_group_id(which)
         if neighbor:

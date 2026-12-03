@@ -761,6 +761,7 @@ class TestAgentSidebarActions(BaseTest):
             agent_sidebar_enabled=True, agent_sidebar_collapsed_groups=set(), agent_sidebar_cols=30,
             agent_sidebar_scope=lambda tm: (source, sibling) if tm is source or tm is sibling else (outside,),
             closed=[], confirmations=[],
+            agent_tracker=AgentTracker(),
         )
 
         def activate(window, switch_os_window_if_needed=False):
@@ -859,6 +860,7 @@ class TestAgentSidebarActions(BaseTest):
         boss.agent_sidebar_enabled = True
         boss.agent_sidebar_scope = lambda tm: (manager,)
         boss.refresh_agent_sidebars = Mock()
+        boss.agent_tracker = AgentTracker()
         for name in ('agents_sidebar_click', 'agents_sidebar_menu', 'set_active_window'):
             setattr(boss, name, MethodType(getattr(Boss, name), boss))
         with patch('kitty.tabs.get_boss', return_value=boss), patch('kitty.boss.set_agents_sidebar_focus'), \
@@ -1077,6 +1079,120 @@ class FakeWindow:
 
 
 class TestAgentTracker(BaseTest):
+    def test_manual_unread_survives_refresh_until_real_refocus(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from kitty.window import Window
+
+        window = FakeWindow('ready', focused=True)
+        window.destroyed = window.ignore_focus_changes = False
+        window.actions_on_focus_change = []
+        window.screen = SimpleNamespace(focus_changed=Mock())
+        window.program_status_seen_by_user = Mock()
+        window.clear_needs_attention = Mock()
+        window.last_cmd_end_notification = None
+        window.os_window_id = 1
+        tracker = AgentTracker()
+        tracker.observe(window)
+        self.assertTrue(tracker.mark_unseen_done(window.id))
+        for _ in range(3):
+            self.ae(tracker.observe(window).state, AgentState.done)
+            self.assertIn(window.id, tracker.unseen_done)
+        boss = SimpleNamespace(agent_tracker=tracker, mark_agent_window_dirty=tracker.mark_dirty)
+        with patch('kitty.window.get_boss', return_value=boss), patch('kitty.window.call_watchers'), \
+                patch('kitty.window.current_focused_os_window_id', return_value=0), patch('kitty.window.update_ime_position_for_window'):
+            # Repeated focus notifications are not a new selection.
+            Window.focus_changed(window, True)
+            self.ae(tracker.observe(window).state, AgentState.done)
+            Window.focus_changed(window, False)
+            self.ae(tracker.observe(window).state, AgentState.done)
+            Window.focus_changed(window, True)
+            self.ae(tracker.observe(window).state, AgentState.idle)
+            self.assertNotIn(window.id, tracker.unseen_done)
+            self.assertTrue(tracker.mark_unseen_done(window.id))
+            # A quick away/back must acknowledge even without an intervening poll.
+            Window.focus_changed(window, False)
+            Window.focus_changed(window, True)
+            self.ae(tracker.observe(window).state, AgentState.idle)
+
+    def test_manual_unread_is_superseded_and_does_not_leak_to_replacement(self):
+        for change in ('working', 'blocked', 'identity', 'closed'):
+            with self.subTest(change=change):
+                window = FakeWindow('ready', focused=True)
+                tracker = AgentTracker()
+                tracker.observe(window)
+                self.assertTrue(tracker.mark_unseen_done(window.id))
+                self.ae(tracker.observe(window).state, AgentState.done)
+                if change == 'closed':
+                    tracker.discard(window.id)
+                elif change == 'identity':
+                    window.child.foreground_processes = [{'cmdline': ['omp']}]
+                elif change == 'working':
+                    window.lines = ('✳ Thinking… (3s · esc to interrupt)',)
+                else:
+                    window.lines = ('Do you want to proceed?', '❯ 1. Yes', '  2. No')
+                result = tracker.observe(window)
+                self.assertNotIn(window.id, tracker.unseen_done)
+                self.assertNotIn(window.id, tracker.manual_unseen_done)
+                if change in ('working', 'blocked'):
+                    self.ae(result.state, AgentState(change))
+                else:
+                    self.ae(result.state, AgentState.idle)
+
+    def test_sidebar_mark_selected_agent_unread_until_next_click(self):
+        from types import MethodType, SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from kitty.boss import Boss
+
+        class Tab(list):
+            effective_title = 'Agents'
+            sidebar_id = 'agents'
+
+        class Manager(list):
+            os_window_id = 1
+            agent_sidebar_enabled = True
+            agent_sidebar_rows = ()
+
+            def set_agent_sidebar_rows(self, rows):
+                self.agent_sidebar_rows = tuple(rows)
+
+        window = FakeWindow('ready', focused=True)
+        tab = Tab([window])
+        manager = Manager([tab])
+        window.tabref = lambda: tab
+        tab.tab_manager_ref = lambda: manager
+        boss = SimpleNamespace(
+            active_window=window, agent_tracker=AgentTracker(), agent_sidebar_flush_timer=0, _agent_debounce_timer=0,
+            os_window_map={1: manager}, window_id_map={window.id: window}, agent_sidebar_scope=lambda tm: (tm,),
+            set_active_window=Mock(return_value=1), notify_agent_outcome=Mock(),
+        )
+        for name in ('agents_sidebar_menu', 'agents_sidebar_click', 'flush_agent_sidebar_updates', '_refresh_agent_sidebar_scope'):
+            setattr(boss, name, MethodType(getattr(Boss, name), boss))
+        boss.agent_tracker.observe(window)
+        with patch('kitty.boss.get_options', return_value=SimpleNamespace(sidecar_grouping='tab')), \
+                patch('kitty.boss.set_agents_sidebar_focus'), patch('kitty.rc.agent_wait.wake_waiters'):
+            boss.agents_sidebar_menu(f'1:{window.id}:mark_unread')
+            self.ae(manager.agent_sidebar_rows[0].state, AgentState.done)
+            self.assertTrue(manager.agent_sidebar_rows[0].is_active)
+            for _ in range(3):
+                boss.agent_tracker.mark_dirty(window.id)
+                boss.flush_agent_sidebar_updates()
+                self.ae(manager.agent_sidebar_rows[0].state, AgentState.done)
+            # Failed activation must not acknowledge unread.
+            boss.set_active_window.return_value = None
+            boss.agents_sidebar_click('1:0')
+            self.ae(boss.agent_tracker.observe(window).state, AgentState.done)
+            boss.set_active_window.return_value = 1
+            boss.agents_sidebar_click('1:0')
+            self.ae(manager.agent_sidebar_rows[0].state, AgentState.idle)
+            self.assertNotIn(window.id, boss.agent_tracker.unseen_done)
+            self.assertTrue(boss.agent_tracker.mark_unseen_done(window.id))
+            boss.flush_agent_sidebar_updates()
+            self.ae(manager.agent_sidebar_rows[0].state, AgentState.done)
+        boss.notify_agent_outcome.assert_not_called()
+
     def test_tracker_caches_and_coalesces_windows(self):
         tracker = AgentTracker()
         self.assertTrue(tracker.refresh_window(FakeWindow('idle text')))

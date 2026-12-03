@@ -125,7 +125,7 @@ class TestEditors(BaseTest):
             os_window_map={3: tm}, window_id_map={12: window},
             agent_sidebar_scope=lambda source: (source,),
             set_active_window=Mock(return_value=3),
-            agent_tracker=SimpleNamespace(mark_unseen_done=Mock(return_value=True)),
+            agent_tracker=SimpleNamespace(mark_unseen_done=Mock(return_value=True), mark_seen=Mock(return_value=False)),
             flush_agent_sidebar_updates=Mock(),
         )
         boss.agents_sidebar_menu = lambda data: Boss.agents_sidebar_menu(boss, data)

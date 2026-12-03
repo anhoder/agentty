@@ -1722,6 +1722,10 @@ class Window:
         if self.destroyed or self.ignore_focus_changes or self.is_focused == focused:
             return
         self.is_focused = focused
+        if focused:
+            get_boss().agent_tracker.mark_seen(self.id)
+        else:
+            get_boss().agent_tracker.focus_lost(self.id)
         call_watchers(weakref.ref(self), 'on_focus_change', {'focused': focused})
         for c in self.actions_on_focus_change:
             try:
@@ -2738,6 +2742,10 @@ class Window:
         # Use current foreground evidence, not the launch argv or a tracker cache.
         processes = self.child.foreground_processes
         resume_agent = Window.agent_for_resume(self, processes)
+        boss = get_boss()
+        if not resume_agent and not self.at_prompt and boss is not None:
+            if (pending := boss.agent_tracker.restored_states.get(self.id)) is not None:
+                resume_agent = pending['agent']
 
         launch_vars = [k for k, _ in self.creation_spec.user_vars] if self.creation_spec else []
         persistent_vars = {*launch_vars, AGENT_ID_VAR, AGENT_SOURCE_VAR, AGENT_SESSION_VAR, AGENT_SESSION_PATH_VAR}
@@ -2776,7 +2784,7 @@ class Window:
                     if self.at_prompt:
                         if self.screen.last_reported_cwd:
                             set_cwd_in_cmdline(path_from_osc7_url(self.screen.last_reported_cwd), cmd)
-        unserialize_data: dict[str, int | float | list[str] | str] = {'id': self.id, 'launch_vars': launch_vars}
+        unserialize_data: dict[str, Any] = {'id': self.id, 'launch_vars': launch_vars}
         removed_agent_command = False
         if cmd:
             creation_agent = detect_agent([{'cmdline': cmd}]) or known_agent_resume_command(cmd, resolved_shell(get_options()))
@@ -2822,6 +2830,9 @@ class Window:
             # Only the agent's identity is saved. The command that resumes it is built from the manifest when the session is
             # restored, so a saved session never carries a command chosen by an agent. The session id travels in --var.
             unserialize_data['agent'] = resume_agent
+            if boss is not None:
+                if (agent_state := boss.agent_tracker.serialize_state(self, resume_agent)) is not None:
+                    unserialize_data['agent_state'] = agent_state
         ans.insert(1, unserialize_launch_flag + json.dumps(unserialize_data))
         ans.extend(cmd)
         return ans

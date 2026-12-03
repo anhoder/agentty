@@ -180,12 +180,12 @@ static PyObject *
 py_cocoa_show_pane_switcher(PyObject *self UNUSED, PyObject *args) {
     unsigned long long os_window_id, tab_id, active_id;
     PyObject *rows;
-    int delta;
-    if (!PyArg_ParseTuple(args, "KKOKi", &os_window_id, &tab_id, &rows, &active_id, &delta)) return NULL;
+    int delta, direction;
+    if (!PyArg_ParseTuple(args, "KKOKii", &os_window_id, &tab_id, &rows, &active_id, &delta, &direction)) return NULL;
 #ifdef __APPLE__
     OSWindow *osw = os_window_for_id(os_window_id);
     if (osw && osw->handle) {
-        bool shown = cocoa_show_pane_switcher(osw, tab_id, rows, active_id, delta);
+        bool shown = cocoa_show_pane_switcher(osw, tab_id, rows, active_id, delta, direction);
         if (PyErr_Occurred()) return NULL;
         if (shown) {
             osw->needs_render = true;

@@ -78,6 +78,7 @@ class WindowSpec:
         # Only present when restoring an agent: execution uses a temporary command
         # and hold, but future saves must retain the user's original launch intent.
         self.pre_resume_command: tuple[list[str], bool] | None = None
+        self.agent_state: dict[str, Any] | None = None
         if hasattr(launch_spec, 'opts'):  # LaunchSpec
             from .launch import LaunchSpec
 
@@ -208,6 +209,8 @@ class Session:
         window_spec = WindowSpec(spec, serialized_id=serialize_data['id'], run_command_at_shell_startup=startup_command)
         window_spec.pre_resume_command = pre_resume_command
         window_spec.font_size_override = font_size_override
+        if resume_argv and isinstance(serialize_data.get('agent_state'), dict) and serialize_data['agent_state'].get('agent') == serialize_data.get('agent'):
+            window_spec.agent_state = serialize_data['agent_state']
         t.windows.append(window_spec)
         t.next_title = None
         if t.pending_resize_spec is not None:
