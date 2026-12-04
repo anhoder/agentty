@@ -292,6 +292,8 @@ class TestPaneSwitcherNative(BaseTest):
     def test_probe_never_uses_python_flags_with_kitty_launcher(self):
         from types import SimpleNamespace
 
+        # This test guards command construction, not source extraction; frozen
+        # builds carry no .m sources to read.
         for frozen, embedded in ((False, True), (True, True), (False, False), (True, False)):
             with self.subTest(frozen=frozen, embedded=embedded), \
                     patch.object(sys, 'frozen', frozen, create=True), \
