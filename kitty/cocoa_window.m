@@ -1434,6 +1434,659 @@ agents_sidebar_update_string(NSString **string, const char *value) {
     return YES;
 }
 
+// GLFW uses this lossless encoding for process-local pane and Tab MIME types.
+static NSString *
+kitty_pane_drag_type(BOOL tab) {
+    NSString *mime = [NSString stringWithFormat:@"application/net.kovidgoyal.kitty-%@-%d", tab ? @"tab" : @"window", getpid()];
+    NSMutableString *type = [NSMutableString stringWithString:@"uti-is-typical-apple-nih."];
+    for (const unsigned char *p = (const unsigned char *)mime.UTF8String; *p; p++) [type appendFormat:@"%02x", *p];
+    return type;
+}
+
+@interface KittyNativeTabDropPreview : NSView
+@property(nonatomic) CGFloat insertionX;
+@property(nonatomic, copy) NSArray<NSString *> *titles;
+@property(nonatomic, copy) NSString *incomingTitle;
+@property(nonatomic) NSUInteger activeIndex;
+@property(nonatomic) NSUInteger hoverIndex;
+@end
+
+@implementation KittyNativeTabDropPreview
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) _hoverIndex = NSNotFound;
+    return self;
+}
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    NSUInteger count = self.titles.count;
+    CGFloat button_width = MIN(NSHeight(bounds), NSWidth(bounds));
+    CGFloat available = MAX(0, NSWidth(bounds) - button_width);
+    if (!count || available <= 0 || NSHeight(bounds) <= 0) return;
+    BOOL hovering = self.hoverIndex != NSNotFound;
+    NSUInteger incoming = MIN(count, (NSUInteger)llround(self.insertionX * count / available));
+    NSUInteger displayed_count = count + (hovering ? 0 : 1);
+    CGFloat tab_width = available / displayed_count;
+    [[NSColor windowBackgroundColor] setFill];
+    NSRectFill(bounds);
+    NSMutableParagraphStyle *paragraph = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    paragraph.alignment = NSTextAlignmentCenter;
+    paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSFont *font = [NSFont systemFontOfSize:12];
+    for (NSUInteger i = 0; i < displayed_count; i++) {
+        BOOL placeholder = !hovering && i == incoming;
+        NSUInteger original = hovering ? i : (i < incoming ? i : i - 1);
+        BOOL hovered = hovering && i == self.hoverIndex;
+        BOOL active = !placeholder && original == self.activeIndex;
+        NSRect cell = NSMakeRect(NSMinX(bounds) + i * tab_width, NSMinY(bounds), tab_width, NSHeight(bounds));
+        if (placeholder || hovered || active) {
+            NSColor *fill = placeholder || hovered ? [[NSColor selectedControlColor] colorWithAlphaComponent:0.18] : [NSColor controlBackgroundColor];
+            [fill setFill]; NSRectFill(NSInsetRect(cell, 1, 1));
+        }
+        [[NSColor separatorColor] setFill];
+        NSRectFill(NSMakeRect(NSMaxX(cell) - 1, NSMinY(cell) + 4, 1, MAX(0, NSHeight(cell) - 8)));
+        if (placeholder || hovered) {
+            [[NSColor controlAccentColor] setStroke];
+            NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(cell, 1.5, 2) xRadius:4 yRadius:4];
+            if (placeholder) { CGFloat dash[] = {4, 3}; [outline setLineDash:dash count:2 phase:0]; }
+            outline.lineWidth = 1; [outline stroke];
+        }
+        NSString *title = placeholder ? (self.incomingTitle.length ? self.incomingTitle : @"New Tab") : self.titles[original];
+        NSRect text = NSInsetRect(cell, MIN(10, tab_width / 4), 0);
+        text.origin.y += MAX(0, (NSHeight(cell) - font.ascender + font.descender) / 2 - 1);
+        text.size.height = MIN(NSHeight(cell), font.ascender - font.descender + 2);
+        [title drawWithRect:text options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+            attributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:[NSColor labelColor], NSParagraphStyleAttributeName:paragraph} context:nil];
+    }
+    [[NSColor secondaryLabelColor] setStroke];
+    NSBezierPath *plus = [NSBezierPath bezierPath];
+    CGFloat x = NSMaxX(bounds) - button_width / 2, y = NSMidY(bounds), radius = MIN(4, button_width / 4);
+    [plus moveToPoint:NSMakePoint(x - radius, y)]; [plus lineToPoint:NSMakePoint(x + radius, y)];
+    [plus moveToPoint:NSMakePoint(x, y - radius)]; [plus lineToPoint:NSMakePoint(x, y + radius)];
+    plus.lineWidth = 1; [plus stroke];
+}
+- (void)dealloc { [_titles release]; [_incomingTitle release]; [super dealloc]; }
+@end
+
+static NSWindow *native_tab_drag_window;
+static KittyNativeTabDropPreview *native_tab_drag_preview;
+static NSWindowTabbingMode native_tab_drag_original_mode;
+static BOOL native_tab_drag_original_bar_visible;
+static unsigned long long native_tab_drag_target_id;
+static NSTimer *native_tab_hover_timer;
+static unsigned long long native_tab_hover_target_id, native_tab_hover_source_id;
+static NSInteger native_tab_hover_source_kind;
+static BOOL native_tab_hover_activated;
+
+@interface KittyNativeTabHoverTimer : NSObject
+- (void)fireNativeTabHover:(NSTimer *)timer;
+@end
+
+static unsigned long long
+native_tab_os_window_id(NSWindow *window) {
+    for (size_t i = 0; i < global_state.num_os_windows; i++) {
+        OSWindow *osw = global_state.os_windows + i;
+        if (osw->handle && glfwGetCocoaWindow(osw->handle) == window) return osw->id;
+    }
+    return 0;
+}
+
+static NSString *
+native_tab_drag_title(NSInteger kind, unsigned long long source) {
+    Window *pane = kind == 1 ? window_for_window_id(source) : NULL;
+    if (kind == 2) {
+        for (size_t i = 0; i < global_state.num_os_windows && !pane; i++) {
+            OSWindow *osw = global_state.os_windows + i;
+            for (unsigned t = 0; t < osw->num_tabs; t++) {
+                Tab *tab = osw->tabs + t;
+                if (tab->id == source && tab->active_window < tab->num_windows) { pane = tab->windows + tab->active_window; break; }
+            }
+        }
+    }
+    NSString *title = nil;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    if (pane && pane->title && PyUnicode_Check(pane->title)) {
+        const char *text = PyUnicode_AsUTF8(pane->title);
+        if (text) title = [NSString stringWithUTF8String:text];
+    }
+    PyGILState_Release(gil);
+    return title.length ? title : @"New Tab";
+}
+
+static unsigned long long
+native_tab_pane_drop(unsigned long long target, NSInteger kind, unsigned long long source, BOOL before, BOOL commit) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *result = global_state.boss ? PyObject_CallMethod(global_state.boss, "native_tab_pane_drop", "KsKOO",
+        target, kind == 2 ? "tab" : "pane", source, before ? Py_True : Py_False, commit ? Py_True : Py_False) : NULL;
+    unsigned long long accepted = result ? PyLong_AsUnsignedLongLong(result) : 0;
+    Py_XDECREF(result);
+    if (PyErr_Occurred()) { PyErr_Print(); accepted = 0; }
+    PyGILState_Release(gil);
+    return accepted;
+}
+
+static BOOL
+native_tab_drag_hover(unsigned long long target, NSInteger kind, unsigned long long source, BOOL activate) {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *result = global_state.boss ? PyObject_CallMethod(global_state.boss, "native_tab_drag_hover", "KsKO",
+        target, kind == 2 ? "tab" : "pane", source, activate ? Py_True : Py_False) : NULL;
+    int accepted = result ? PyObject_IsTrue(result) : 0;
+    Py_XDECREF(result);
+    if (PyErr_Occurred()) { PyErr_Print(); accepted = 0; }
+    PyGILState_Release(gil);
+    return accepted > 0;
+}
+
+// AppKit exposes tab order and bar visibility, but not individual tab views.
+// Derive the bar from the unobscured content and the standard title frame,
+// without depending on AppKit's private view hierarchy or class names.
+static NSRect
+native_tab_bar_rect(NSWindow *window) {
+    NSRect standard_content = [NSWindow contentRectForFrameRect:window.frame
+        styleMask:window.styleMask & ~NSWindowStyleMaskFullSizeContentView];
+    CGFloat top = NSMaxY(standard_content);
+    CGFloat bottom = [window convertPointToScreen:NSMakePoint(0, NSMaxY(window.contentLayoutRect))].y;
+    return NSMakeRect(NSMinX(window.frame), bottom, NSWidth(window.frame), MAX(0, top - bottom));
+}
+
+static void
+cancel_native_tab_hover(void) {
+    [native_tab_hover_timer invalidate];
+    [native_tab_hover_timer release];
+    native_tab_hover_timer = nil;
+    native_tab_hover_target_id = native_tab_hover_source_id = 0;
+    native_tab_hover_source_kind = 0;
+    native_tab_hover_activated = NO;
+}
+
+static void
+clear_native_tab_drag_preview(void) {
+    [native_tab_drag_preview removeFromSuperview];
+    if (native_tab_drag_target_id) native_tab_pane_drop(native_tab_drag_target_id, 1, 0, NO, NO);
+    native_tab_drag_target_id = 0;
+    if (!native_tab_drag_window) return;
+    NSWindow *window = native_tab_drag_window;
+    native_tab_drag_window = nil;
+    if (window.tabGroup.isTabBarVisible != native_tab_drag_original_bar_visible) [window toggleTabBar:nil];
+    window.tabbingMode = native_tab_drag_original_mode;
+    [window release];
+}
+
+static void
+clear_native_tab_drag(void) {
+    cancel_native_tab_hover();
+    clear_native_tab_drag_preview();
+}
+
+static BOOL
+native_tab_drop_slot(NSPoint point, NSRect bar, NSUInteger count, NSUInteger *index, BOOL *before, CGFloat *insertion_x) {
+    // Leave AppKit's trailing new-tab button alone. Its square follows the
+    // measured bar height, including when the system changes its metrics.
+    CGFloat width = NSWidth(bar) - NSHeight(bar);
+    if (!count || NSHeight(bar) <= 0 || width <= 0 || !NSPointInRect(point, bar) || point.x >= NSMinX(bar) + width) return NO;
+    CGFloat offset = (point.x - NSMinX(bar)) * count / width;
+    *index = MIN(count - 1, (NSUInteger)offset);
+    *before = offset - *index < 0.5;
+    *insertion_x = (*index + (*before ? 0 : 1)) * width / count;
+    return YES;
+}
+
+static BOOL
+native_tab_hover_slot(NSPoint point, NSRect bar, NSUInteger count, NSUInteger *index) {
+    BOOL before;
+    CGFloat insertion_x;
+    if (!native_tab_drop_slot(point, bar, count, index, &before, &insertion_x)) return NO;
+    CGFloat offset = (point.x - NSMinX(bar)) * count / (NSWidth(bar) - NSHeight(bar));
+    CGFloat fraction = offset - *index;
+    return fraction >= 0.2 && fraction < 0.8;
+}
+
+static BOOL
+native_tab_window_belongs_to_process(NSInteger number) {
+    CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)number);
+    BOOL owned = NO;
+    for (NSDictionary *info in (NSArray *)windows) {
+        if ([info[(id)kCGWindowNumber] integerValue] == number) {
+            owned = [info[(id)kCGWindowOwnerPID] intValue] == getpid();
+            break;
+        }
+    }
+    if (windows) CFRelease(windows);
+    return owned;
+}
+
+static NSWindow *
+native_tab_window_at_point(NSPoint point) {
+    NSInteger below = 0;
+    for (;;) {
+        NSInteger number = [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:below];
+        if (number <= 0 || number == below) return nil;
+        NSWindow *window = [NSApp windowWithWindowNumber:number];
+        // Drag images need not be in NSApp.windows. Check ownership before
+        // skipping an unknown number so another app still blocks the target.
+        if (!window && !native_tab_window_belongs_to_process(number)) return nil;
+        if (window && native_tab_os_window_id(window))
+            return window.visible && !window.miniaturized && NSPointInRect(point, window.frame) ? window : nil;
+        below = number;
+    }
+}
+
+static BOOL update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source, BOOL commit);
+
+@implementation KittyNativeTabHoverTimer
+- (void)fireNativeTabHover:(NSTimer *)timer {
+    if (timer != native_tab_hover_timer) return;
+    [native_tab_hover_timer invalidate];
+    [native_tab_hover_timer release];
+    native_tab_hover_timer = nil;
+    NSPoint point = [NSEvent mouseLocation];
+    NSWindow *window = native_tab_window_at_point(point);
+    NSArray<NSWindow *> *windows = window.tabGroup.windows;
+    NSUInteger index;
+    if (!OPT(macos_native_tabs) || !window.tabGroup.isTabBarVisible ||
+            !native_tab_hover_slot(point, native_tab_bar_rect(window), windows.count, &index) ||
+            native_tab_os_window_id(windows[index]) != native_tab_hover_target_id) {
+        clear_native_tab_drag();
+        return;
+    }
+    // Mark first: selecting the target changes the visible NSWindow, not the
+    // stable hover target or drag source, and must not start another dwell.
+    native_tab_hover_activated = YES;
+    if (!native_tab_drag_hover(native_tab_hover_target_id, native_tab_hover_source_kind, native_tab_hover_source_id, YES)) {
+        clear_native_tab_drag();
+        return;
+    }
+    update_native_tab_drag(point, native_tab_hover_source_kind, native_tab_hover_source_id, NO);
+}
+@end
+
+static BOOL
+update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source, BOOL commit) {
+    if (!OPT(macos_native_tabs) || !source || (kind != 1 && kind != 2)) { clear_native_tab_drag(); return NO; }
+    if (native_tab_hover_source_id && (native_tab_hover_source_id != source || native_tab_hover_source_kind != kind))
+        cancel_native_tab_hover();
+    NSWindow *window = native_tab_window_at_point(point);
+    if (!window || !(window.styleMask & NSWindowStyleMaskTitled)) { clear_native_tab_drag(); return NO; }
+    NSRect bar = native_tab_bar_rect(window);
+    CGFloat header_bottom = window.tabGroup.isTabBarVisible ? NSMinY(bar) :
+        [window convertPointToScreen:NSMakePoint(0, NSMaxY(window.contentLayoutRect))].y -
+        (NSMaxY(window.frame) - NSMaxY([NSWindow contentRectForFrameRect:window.frame
+            styleMask:window.styleMask & ~NSWindowStyleMaskFullSizeContentView]));
+    if (point.y < header_bottom) { clear_native_tab_drag(); return NO; }
+    if (native_tab_drag_window != window) {
+        // Selecting a hovered tab replaces the visible frame, but not the
+        // pending/activated hover. Only reparent the transient bar UI here.
+        clear_native_tab_drag_preview();
+        native_tab_drag_window = [window retain];
+        native_tab_drag_original_mode = window.tabbingMode;
+        native_tab_drag_original_bar_visible = window.tabGroup.isTabBarVisible;
+        // A lone independent window normally disallows automatic grouping.
+        // Reveal its real AppKit bar only for this drag; never create a window.
+        if (!native_tab_drag_original_bar_visible) {
+            window.tabbingMode = NSWindowTabbingModeAutomatic;
+            [window toggleTabBar:nil];
+        }
+    }
+    [window.contentView.superview layoutSubtreeIfNeeded];
+    bar = native_tab_bar_rect(window);
+    // The entire titlebar and native tab bar form one forgiving drop target.
+    // Project the pointer onto the real tab strip so the preview and commit
+    // share insertion positions even above the strip or over its trailing +.
+    NSRect header = NSMakeRect(NSMinX(window.frame), NSMinY(bar), NSWidth(window.frame), NSMaxY(window.frame) - NSMinY(bar));
+    if (!NSPointInRect(point, header)) { clear_native_tab_drag(); return NO; }
+    NSPoint slot_point = NSMakePoint(MIN(point.x, NSMaxX(bar) - NSHeight(bar) - 0.5), NSMidY(bar));
+    NSArray<NSWindow *> *windows = window.tabGroup.windows;
+    if (!windows.count) windows = @[window];
+    NSUInteger index;
+    BOOL before;
+    CGFloat insertion_x;
+    if (!window.tabGroup.isTabBarVisible || !native_tab_drop_slot(slot_point, bar, windows.count, &index, &before, &insertion_x)) {
+        clear_native_tab_drag(); return NO;
+    }
+    NSWindow *target = windows[index];
+    unsigned long long target_id = native_tab_os_window_id(target);
+    if (!target_id) { clear_native_tab_drag(); return NO; }
+    NSUInteger hover_index;
+    BOOL hovering = native_tab_hover_slot(point, bar, windows.count, &hover_index);
+    if (hovering) {
+        target = windows[hover_index];
+        target_id = native_tab_os_window_id(target);
+        if (!target_id || !native_tab_drag_hover(target_id, kind, source, NO)) {
+            clear_native_tab_drag();
+            return NO;
+        }
+        if (commit) {
+            // The body offers selection, not insertion or an implicit merge.
+            // Consume release here so the source cannot fall back to detach.
+            clear_native_tab_drag();
+            return YES;
+        }
+        if (native_tab_drag_target_id) native_tab_pane_drop(native_tab_drag_target_id, kind, 0, NO, NO);
+        native_tab_drag_target_id = 0;
+        if (native_tab_hover_target_id != target_id) {
+            cancel_native_tab_hover();
+            native_tab_hover_target_id = target_id;
+            native_tab_hover_source_kind = kind;
+            native_tab_hover_source_id = source;
+        }
+        if (!native_tab_hover_timer && !native_tab_hover_activated) {
+            static KittyNativeTabHoverTimer *receiver;
+            if (!receiver) receiver = [[KittyNativeTabHoverTimer alloc] init];
+            native_tab_hover_timer = [[NSTimer timerWithTimeInterval:0.6 target:receiver
+                selector:@selector(fireNativeTabHover:) userInfo:nil repeats:NO] retain];
+            [[NSRunLoop currentRunLoop] addTimer:native_tab_hover_timer forMode:NSRunLoopCommonModes];
+            [[NSRunLoop currentRunLoop] addTimer:native_tab_hover_timer forMode:NSEventTrackingRunLoopMode];
+        }
+    } else {
+        cancel_native_tab_hover();
+    }
+    if (commit) {
+        // Restore the transient UI before moving panes can destroy the source
+        // window or AppKit can change the group's real visibility.
+        [target retain];
+        clear_native_tab_drag();
+        unsigned long long moved_id = native_tab_pane_drop(target_id, kind, source, before, YES);
+        OSWindow *moved = moved_id ? os_window_for_id(moved_id) : NULL;
+        NSWindow *moved_window = moved && moved->handle ? glfwGetCocoaWindow(moved->handle) : nil;
+        if (moved_window && moved_window != target) [target addTabbedWindow:moved_window ordered:before ? NSWindowBelow : NSWindowAbove];
+        [target release];
+        return moved_id != 0;
+    }
+    if (!hovering) {
+        if (native_tab_drag_target_id && native_tab_drag_target_id != target_id)
+            native_tab_pane_drop(native_tab_drag_target_id, kind, 0, NO, NO);
+        native_tab_drag_target_id = target_id;
+        if (!native_tab_pane_drop(target_id, kind, source, before, NO)) { clear_native_tab_drag(); return NO; }
+    }
+    if (!native_tab_drag_preview) native_tab_drag_preview = [[KittyNativeTabDropPreview alloc] initWithFrame:NSZeroRect];
+    NSView *frame_view = window.contentView.superview;
+    NSRect local_bar = [window convertRectFromScreen:bar];
+    native_tab_drag_preview.frame = [frame_view convertRect:local_bar fromView:nil];
+    native_tab_drag_preview.insertionX = insertion_x;
+    native_tab_drag_preview.hoverIndex = hovering ? hover_index : NSNotFound;
+    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:windows.count];
+    for (NSWindow *tab_window in windows) {
+        NSString *title = tab_window.tab.title.length ? tab_window.tab.title : tab_window.title;
+        [titles addObject:title ? title : @""];
+    }
+    if (![native_tab_drag_preview.titles isEqualToArray:titles]) native_tab_drag_preview.titles = titles;
+    if (!hovering) {
+        NSString *incoming_title = native_tab_drag_title(kind, source);
+        if (![native_tab_drag_preview.incomingTitle isEqualToString:incoming_title]) native_tab_drag_preview.incomingTitle = incoming_title;
+    }
+    NSWindow *selected = window.tabGroup.selectedWindow;
+    native_tab_drag_preview.activeIndex = [windows indexOfObjectIdenticalTo:selected ? selected : window];
+    [frame_view addSubview:native_tab_drag_preview positioned:NSWindowAbove relativeTo:nil];
+    [native_tab_drag_preview setNeedsDisplay:YES];
+    return YES;
+}
+
+@interface NSWindow (KittyNativePaneTabDrag)
+- (BOOL)kittyUpdatePaneTabDragAtScreenPoint:(NSPoint)point sourceKind:(NSInteger)kind sourceID:(uint64_t)source commit:(BOOL)commit;
+- (void)kittyClearPaneTabDrag;
+@end
+
+@implementation NSWindow (KittyNativePaneTabDrag)
+- (BOOL)kittyUpdatePaneTabDragAtScreenPoint:(NSPoint)point sourceKind:(NSInteger)kind sourceID:(uint64_t)source commit:(BOOL)commit {
+    return update_native_tab_drag(point, kind, source, commit);
+}
+- (void)kittyClearPaneTabDrag { clear_native_tab_drag(); }
+@end
+
+@interface KittyPaneActions : NSObject
+- (void)performPaneAction:(NSMenuItem *)item;
+@end
+@implementation KittyPaneActions
+- (void)performPaneAction:(NSMenuItem *)item {
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(pane_arrangement_action, "Ks", (unsigned long long)item.tag, [item.representedObject UTF8String]);
+    PyGILState_Release(gil);
+}
+@end
+
+static void
+add_pane_arrangement_items(NSMenu *menu, unsigned long long window_id) {
+    static KittyPaneActions *handler = nil;
+    if (!handler) handler = [[KittyPaneActions alloc] init];
+    NSArray *titles = @[@"Move Pane to New Tab", @"Move Pane to New Window", @"Move Pane To…", @"Swap Pane With…", @"Undo Pane Arrangement", @"Arrange Panes…"];
+    NSArray *actions = @[@"new_tab", @"new_window", @"move", @"swap", @"undo", @"arrange"];
+    for (NSUInteger i = 0; i < actions.count; i++) {
+        NSMenuItem *item = [[[NSMenuItem alloc] initWithTitle:titles[i] action:@selector(performPaneAction:) keyEquivalent:@""] autorelease];
+        item.target = handler; item.tag = (NSInteger)window_id; item.representedObject = actions[i];
+        [menu addItem:item];
+    }
+}
+
+bool
+cocoa_show_pane_actions(unsigned long long os_window_id, unsigned long long window_id) {
+    OSWindow *osw = os_window_for_id(os_window_id);
+    if (!osw || !osw->handle || !window_for_window_id(window_id)) return false;
+    NSWindow *window = glfwGetCocoaWindow(osw->handle);
+    if (!window.contentView) return false;
+    NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Pane Actions"] autorelease];
+    add_pane_arrangement_items(menu, window_id);
+    NSPoint point = [window.contentView convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    [menu popUpMenuPositioningItem:nil atLocation:point inView:window.contentView];
+    return true;
+}
+
+static const void *kitty_pane_controls_key = &kitty_pane_controls_key;
+
+@interface KittyPaneControlButton : NSButton {
+    NSTrackingArea *hover_tracking_area;
+    id_type pane_id, os_window_id;
+    BOOL drag_control;
+}
+@property(nonatomic) id_type paneID;
+@property(nonatomic) id_type osWindowID;
+@property(nonatomic) BOOL dragControl;
+- (void)activatePane:(id)sender;
+- (void)showPaneActions:(id)sender;
+@end
+
+@implementation KittyPaneControlButton
+@synthesize paneID = pane_id, osWindowID = os_window_id, dragControl = drag_control;
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)canBecomeKeyView { return NO; }
+- (void)dealloc {
+    if (hover_tracking_area) [self removeTrackingArea:hover_tracking_area];
+    [hover_tracking_area release];
+    [super dealloc];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (hover_tracking_area) [self removeTrackingArea:hover_tracking_area];
+    [hover_tracking_area release];
+    hover_tracking_area = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:hover_tracking_area];
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    [self addCursorRect:self.visibleRect cursor:drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    [(drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor) set];
+}
+- (void)mouseMoved:(NSEvent *)event { [self mouseEntered:event]; }
+- (void)cursorUpdate:(NSEvent *)event { [self mouseEntered:event]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; [NSCursor.arrowCursor set]; }
+- (void)activatePane:(id)sender {
+    (void)sender;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(set_active_window, "KO", (unsigned long long)pane_id, Py_True);
+    PyGILState_Release(gil);
+}
+- (void)showPaneActions:(id)sender {
+    (void)sender;
+    cocoa_show_pane_actions((unsigned long long)os_window_id, (unsigned long long)pane_id);
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (!drag_control) { [super mouseDown:event]; return; }
+    // Do not activate a pane, select terminal text, or start a drag on mouse-down.
+    // Only the two mouse events needed for tracking are consumed; typing stays in the terminal.
+    [self retain];
+    [self highlight:YES];
+    NSPoint origin = event.locationInWindow;
+    CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1;
+    CGFloat threshold = OPT(drag_threshold) / scale;
+    for (;;) {
+        NSEvent *next = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
+        if (!next) break;
+        if (next.type == NSEventTypeLeftMouseUp) {
+            if (NSPointInRect([self convertPoint:next.locationInWindow fromView:nil], self.bounds)) [self activatePane:nil];
+            break;
+        }
+        CGFloat dx = next.locationInWindow.x - origin.x, dy = next.locationInWindow.y - origin.y;
+        if (OPT(drag_threshold) && dx * dx + dy * dy > threshold * threshold) {
+            [self highlight:NO];
+            [NSCursor.closedHandCursor set];
+            PyGILState_STATE gil = PyGILState_Ensure();
+            call_boss(start_sidebar_window_drag, "K", (unsigned long long)pane_id);
+            PyGILState_Release(gil);
+            break;
+        }
+    }
+    [self highlight:NO];
+    [NSCursor.arrowCursor set];
+    [self.window invalidateCursorRectsForView:self];
+    [self release];
+}
+@end
+
+@interface KittyPaneControls : NSObject {
+    KittyPaneControlButton *drag_button, *menu_button;
+    BOOL seen;
+}
+@property(nonatomic, retain) KittyPaneControlButton *dragButton;
+@property(nonatomic, retain) KittyPaneControlButton *menuButton;
+@property(nonatomic) BOOL seen;
+@end
+
+@implementation KittyPaneControls
+@synthesize dragButton = drag_button, menuButton = menu_button, seen;
+- (void)dealloc {
+    [drag_button removeFromSuperview]; [menu_button removeFromSuperview];
+    [drag_button release]; [menu_button release];
+    [super dealloc];
+}
+@end
+
+static BOOL
+pane_control_frames(NSRect pane, BOOL flipped, NSRect search, NSRect *drag, NSRect *menu) {
+    const CGFloat button = 22, inset = 4, gap = 4;
+    *drag = *menu = NSZeroRect;
+    NSRect available = NSInsetRect(pane, inset, inset);
+    if (NSWidth(available) < button || NSHeight(available) < button) return NO;
+    BOOL show_drag = NSWidth(available) >= 2 * button + gap;
+    CGFloat y = flipped ? NSMinY(available) : NSMaxY(available) - button;
+    CGFloat width = show_drag ? 2 * button + gap : button;
+    NSRect row = NSMakeRect(NSMaxX(available) - width, y, width, button);
+    if (!NSIsEmptyRect(search) && NSIntersectsRect(row, search)) {
+        row.origin.y = flipped ? NSMaxY(search) + gap : NSMinY(search) - gap - button;
+        if (!NSContainsRect(available, row)) return NO;
+    }
+    *menu = NSMakeRect(NSMaxX(row) - button, row.origin.y, button, button);
+    if (show_drag) *drag = NSMakeRect(NSMinX(row), row.origin.y, button, button);
+    return YES;
+}
+
+static KittyPaneControlButton *
+new_pane_control_button(id_type os_window_id, id_type pane_id, BOOL drag) {
+    KittyPaneControlButton *button = [[[KittyPaneControlButton alloc] initWithFrame:NSZeroRect] autorelease];
+    button.paneID = pane_id; button.osWindowID = os_window_id; button.dragControl = drag;
+    [button setButtonType:NSButtonTypeMomentaryPushIn];
+    button.bezelStyle = NSBezelStyleSmallSquare;
+    button.controlSize = NSControlSizeSmall;
+    button.bordered = YES;
+    button.showsBorderOnlyWhileMouseInside = NO;
+    button.imagePosition = NSImageOnly;
+    button.imageScaling = NSImageScaleProportionallyDown;
+    button.contentTintColor = NSColor.labelColor;
+    button.title = @"";
+    button.focusRingType = NSFocusRingTypeNone;
+    button.target = button;
+    button.action = drag ? @selector(activatePane:) : @selector(showPaneActions:);
+    button.toolTip = drag ? @"Drag pane to move it" : @"Pane actions";
+    button.accessibilityLabel = drag ? @"Move pane" : @"Pane actions";
+    button.accessibilityHelp = drag ? @"Drag to move this pane to another pane, tab, or window. Click to focus it." : @"Show pane arrangement actions";
+    if (@available(macOS 11.0, *)) {
+        NSImage *image = [NSImage imageWithSystemSymbolName:drag ? @"line.3.horizontal" : @"ellipsis" accessibilityDescription:button.accessibilityLabel];
+        button.image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:14
+            weight:NSFontWeightSemibold scale:NSImageSymbolScaleMedium]];
+    } else {
+        button.image = [NSImage imageNamed:drag ? NSImageNameListViewTemplate : NSImageNameActionTemplate];
+    }
+    return button;
+}
+
+void
+cocoa_update_pane_controls(void *ptr) {
+    OSWindow *osw = ptr;
+    if (!osw || !osw->handle) return;
+    NSWindow *window = glfwGetCocoaWindow(osw->handle);
+    NSView *content = window.contentView;
+    if (!content) return;
+    NSMutableDictionary<NSNumber *, KittyPaneControls *> *controls = objc_getAssociatedObject(window, kitty_pane_controls_key);
+    for (KittyPaneControls *item in controls.objectEnumerator) {
+        item.seen = NO;
+        if (osw->pane_animation.active) item.dragButton.hidden = item.menuButton.hidden = YES;
+    }
+    if (osw->pane_animation.active) return;
+    CGFloat scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
+    NSRect bounds = content.bounds;
+    NSDictionary<NSNumber *, KittySearchOverlay *> *searches = search_overlays_for_window(window);
+    if (osw->active_tab < osw->num_tabs) {
+        Tab *tab = osw->tabs + osw->active_tab;
+        for (unsigned i = 0; i < tab->num_windows; i++) {
+            Window *pane = tab->windows + i;
+            if (!pane->visible || !pane->render_data.screen || !pane->pane_controls_visible) continue;
+            const WindowGeometry *g = &pane->render_data.geometry;
+            CGFloat height = (g->bottom - g->top) / scale;
+            CGFloat y = content.isFlipped ? NSMinY(bounds) + g->top / scale : NSMaxY(bounds) - g->top / scale - height;
+            NSRect rect = NSIntersectionRect(bounds, NSMakeRect(NSMinX(bounds) + g->left / scale, y, (g->right - g->left) / scale, height));
+            NSNumber *key = @(pane->id);
+            KittySearchOverlay *search = searches[key];
+            NSRect drag_frame, menu_frame;
+            if (!pane_control_frames(rect, content.isFlipped, search && !search.hidden ? search.frame : NSZeroRect, &drag_frame, &menu_frame)) continue;
+            KittyPaneControls *item = controls[key];
+            if (!item) {
+                if (!controls) {
+                    controls = [NSMutableDictionary dictionary];
+                    objc_setAssociatedObject(window, kitty_pane_controls_key, controls, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                item = [[[KittyPaneControls alloc] init] autorelease];
+                item.dragButton = new_pane_control_button(osw->id, pane->id, YES);
+                item.menuButton = new_pane_control_button(osw->id, pane->id, NO);
+                controls[key] = item;
+                [content addSubview:item.dragButton];
+                [content addSubview:item.menuButton];
+            }
+            item.seen = YES;
+            item.dragButton.hidden = NSIsEmptyRect(drag_frame);
+            item.menuButton.hidden = NO;
+            if (!NSEqualRects(item.dragButton.frame, drag_frame)) item.dragButton.frame = drag_frame;
+            if (!NSEqualRects(item.menuButton.frame, menu_frame)) item.menuButton.frame = menu_frame;
+        }
+    }
+    NSMutableArray<NSNumber *> *stale = nil;
+    for (NSNumber *key in controls) {
+        KittyPaneControls *item = controls[key];
+        if (!item.seen) {
+            [item.dragButton removeFromSuperview]; [item.menuButton removeFromSuperview];
+            if (!stale) stale = [NSMutableArray array];
+            [stale addObject:key];
+        }
+    }
+    if (stale) [controls removeObjectsForKeys:stale];
+}
+
 @interface KittyAgentsSidebarEntry : NSObject {
 @public
     NSNumber *identity;
@@ -1522,6 +2175,40 @@ agents_sidebar_font(CGFloat size, BOOL bold) {
 @end
 
 
+@interface KittySidebarDropPreview : NSView
+@property(copy) NSString *caption;
+@property BOOL insertion;
+@property BOOL after;
+@end
+@implementation KittySidebarDropPreview
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSColor *accent = NSColor.controlAccentColor;
+    if (self.insertion) {
+        [accent setFill];
+        NSRectFill(NSMakeRect(3, self.after ? NSMaxY(self.bounds) - 3 : 1, MAX(0, NSWidth(self.bounds) - 6), 2));
+    } else {
+        NSRect rect = NSInsetRect(self.bounds, 3, 1);
+        [[accent colorWithAlphaComponent:0.15] setFill]; NSRectFill(rect);
+        [accent setStroke];
+        NSBezierPath *path = [NSBezierPath bezierPathWithRect:NSInsetRect(rect, 0.5, 0.5)];
+        CGFloat dash[] = {4, 3}; [path setLineDash:dash count:2 phase:0]; [path stroke];
+    }
+    NSDictionary *attrs = @{NSFontAttributeName:agents_sidebar_font(10, YES), NSForegroundColorAttributeName:NSColor.labelColor};
+    NSSize size = [self.caption sizeWithAttributes:attrs];
+    NSRect label = NSMakeRect(8, self.insertion ? (self.after ? MAX(3, NSHeight(self.bounds) - size.height - 5) : 4) : NSMidY(self.bounds) - size.height / 2,
+        MIN(size.width + 10, MAX(0, NSWidth(self.bounds) - 16)), size.height + 2);
+    [NSColor.controlBackgroundColor setFill]; NSRectFill(label);
+    NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSMutableDictionary *text_attrs = [[attrs mutableCopy] autorelease]; text_attrs[NSParagraphStyleAttributeName] = style;
+    [self.caption drawInRect:NSInsetRect(label, 5, 1) withAttributes:text_attrs];
+}
+- (void)dealloc { [_caption release]; [super dealloc]; }
+@end
+
 @interface KittyAgentsSidebarView : NSView <NSOutlineViewDataSource, NSOutlineViewDelegate> {
     unsigned os_window_id;
     NSArray<KittyAgentsSidebarEntry *> *entries;
@@ -1557,6 +2244,11 @@ agents_sidebar_font(CGFloat size, BOOL bold) {
     unsigned long long link_source_window_id;
     BOOL link_source_is_editor;
     NSString *sidebarFontFamily;
+    NSView *drop_preview;
+    NSMutableSet *drag_expanded_groups;
+    NSString *drag_hover_group;
+    NSTimeInterval drag_hover_started;
+    BOOL sidebar_drop_active;
 }
 @property(copy) NSString *grouping;
 @property BOOL resizePending;
@@ -1590,6 +2282,9 @@ agents_sidebar_font(CGFloat size, BOOL bold) {
 - (void)rebuildOutline;
 - (void)syncGroupExpansion;
 - (void)setGroup:(id)group expanded:(BOOL)expanded animated:(BOOL)animated;
+- (void)activateNode:(id)node;
+- (void)startDraggingNode:(id)node;
+- (void)clearSidebarDropPreview;
 + (NSMutableSet<NSString *> *)sharedCollapsedGroups;
 + (void)setSharedCollapsedGroups:(const char **)keys count:(size_t)count;
 @end
@@ -1653,6 +2348,34 @@ agents_sidebar_font(CGFloat size, BOOL bold) {
     [(KittyAgentsSidebarView *)sidebar kittySidebarHandleKeyEvent:event];
 }
 - (void)keyUp:(NSEvent *)event { (void)event; }
+- (void)mouseDown:(NSEvent *)event {
+    if (event.type != NSEventTypeLeftMouseDown || (event.modifierFlags & NSEventModifierFlagControl)) { [super mouseDown:event]; return; }
+    NSPoint origin = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger row = [self rowAtPoint:origin];
+    id node = row >= 0 ? [self itemAtRow:row] : nil;
+    if (!node || [node isKindOfClass:NSString.class] || !OPT(drag_threshold)) { [super mouseDown:event]; return; }
+    [node retain];
+    for (;;) {
+        NSEvent *next = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskKeyDown];
+        if (!next || next.type == NSEventTypeLeftMouseUp) {
+            NSInteger current_row = [self rowForItem:node];
+            if (current_row >= 0) [self selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)current_row] byExtendingSelection:NO];
+            [(KittyAgentsSidebarView *)self.delegate activateNode:node];
+            break;
+        }
+        if (next.type == NSEventTypeKeyDown) {
+            if (next.keyCode == 53) break;
+            continue;
+        }
+        NSPoint point = [self convertPoint:next.locationInWindow fromView:nil];
+        CGFloat dx = point.x - origin.x, dy = point.y - origin.y, threshold = OPT(drag_threshold) / MAX(1.0, self.window.backingScaleFactor);
+        if (dx * dx + dy * dy > threshold * threshold) {
+            [(KittyAgentsSidebarView *)self.delegate startDraggingNode:node];
+            break;
+        }
+    }
+    [node release];
+}
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     NSInteger row = [self rowAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
     if (row >= 0) [self selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
@@ -2092,6 +2815,8 @@ static NSColor *KittySidebarSeparatorColor(void) {
         cell_width_pixels = MAX(1u, cell_width);
         collapsed_groups = [[KittyAgentsSidebarView sharedCollapsedGroups] retain];
         previous_responders = [[NSHashTable weakObjectsHashTable] retain];
+        drag_expanded_groups = [[NSMutableSet alloc] init];
+        [self registerForDraggedTypes:@[kitty_pane_drag_type(NO), kitty_pane_drag_type(YES)]];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sharedGroupStateChanged:)
                                                    name:@"KittyAgentsSidebarGroupStateChanged" object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sharedSectionStateChanged:)
@@ -2129,7 +2854,7 @@ static NSColor *KittySidebarSeparatorColor(void) {
             header.cell.truncatesLastVisibleLine = YES;
             header.cell.lineBreakMode = NSLineBreakByTruncatingTail;
         }
-        agents_header.title = @"Agents: 0 agents · 0 groups(tab)"; agents_header.target = self; agents_header.action = @selector(toggleAgentsSection:);
+        agents_header.title = @"Agents: 0 agents · 0 groups"; agents_header.target = self; agents_header.action = @selector(toggleAgentsSection:);
         agents_header.allowsExpansionToolTips = NO;
         agents_header.image = [[NSImage imageWithSystemSymbolName:@"sparkles" accessibilityDescription:nil]
             imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:KittySidebarSectionTint(YES)]];
@@ -2171,6 +2896,7 @@ static NSColor *KittySidebarSeparatorColor(void) {
         outline.emptyStateText = @"No Agents";
         outline.dataSource = self;
         outline.delegate = self;
+        [outline unregisterDraggedTypes];
         outline.target = self;
         outline.action = @selector(outlineClicked:);
         scroll_view.documentView = outline;
@@ -2192,6 +2918,7 @@ static NSColor *KittySidebarSeparatorColor(void) {
         editor_outline.rowHeight = 48;
         editor_outline.usesAutomaticRowHeights = NO; editor_outline.intercellSpacing = NSMakeSize(0, 0);
         editor_outline.dataSource = self; editor_outline.delegate = self; editor_outline.allowsTypeSelect = NO;
+        [editor_outline unregisterDraggedTypes];
         editor_outline.target = self; editor_outline.action = @selector(outlineClicked:);
         editor_outline.accessibilityLabel = @"Editors"; editor_outline.emptyStateText = @"No Editors"; editor_scroll_view.documentView = editor_outline;
         editor_scroll_view.resizeTopEdgeCursor = YES;
@@ -2410,10 +3137,10 @@ static NSColor *KittySidebarSeparatorColor(void) {
     [self setNeedsDisplay:YES];
 }
 
-- (void)viewDidHide { [super viewDidHide]; resizing = NO; resize_preview_width = resize_start_width = 0; [resize_indicator removeFromSuperview]; [self setNeedsDisplay:YES]; }
+- (void)viewDidHide { [super viewDidHide]; [self clearSidebarDropPreview]; resizing = NO; resize_preview_width = resize_start_width = 0; [resize_indicator removeFromSuperview]; [self setNeedsDisplay:YES]; }
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    if (!self.window) [self cancelWidthResize];
+    if (!self.window) { [self cancelWidthResize]; [self clearSidebarDropPreview]; }
 }
 
 - (void)updateTrackingAreas {
@@ -2481,7 +3208,7 @@ static NSColor *KittySidebarSeparatorColor(void) {
 - (void)syncGroupExpansion {
     syncing_outline = YES;
     for (id node in root_nodes) {
-        if ([node isKindOfClass:[NSString class]]) [self setGroup:node expanded:![collapsed_groups containsObject:node] animated:YES];
+        if ([node isKindOfClass:[NSString class]]) [self setGroup:node expanded:![collapsed_groups containsObject:node] || [drag_expanded_groups containsObject:node] animated:YES];
     }
     syncing_outline = NO;
 }
@@ -2637,7 +3364,7 @@ static NSColor *KittySidebarSeparatorColor(void) {
     [outline reloadData];
     for (id node in root_nodes) {
         if (![node isKindOfClass:[NSString class]]) continue;
-        if ([collapsed_groups containsObject:node]) [outline collapseItem:node];
+        if ([collapsed_groups containsObject:node] && ![drag_expanded_groups containsObject:node]) [outline collapseItem:node];
         else [outline expandItem:node];
     }
     [outline noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, (NSUInteger)outline.numberOfRows)]];
@@ -2883,6 +3610,104 @@ static NSColor *KittySidebarSeparatorColor(void) {
     syncing_outline = was_syncing;
     [self setFocusBorderNeedsDisplay];
 }
+- (void)startDraggingNode:(id)node {
+    unsigned long long window_id = [node isKindOfClass:KittyAgentsSidebarEntry.class] ? ((KittyAgentsSidebarEntry *)node)->identity.unsignedLongLongValue : [node unsignedLongLongValue];
+    if (!window_id) return;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(start_sidebar_window_drag, "K", window_id);
+    PyGILState_Release(gil);
+}
+- (void)clearSidebarDropTarget {
+    [drop_preview removeFromSuperview];
+    if (!sidebar_drop_active) return;
+    sidebar_drop_active = NO;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(sidebar_pane_drop, "KKsKsO", (unsigned long long)os_window_id, 0ULL, "pane", 0ULL, "into", Py_False);
+    PyGILState_Release(gil);
+}
+- (void)clearSidebarDropPreview {
+    [self clearSidebarDropTarget];
+    [drag_hover_group release]; drag_hover_group = nil;
+    BOOL was_syncing = syncing_outline; syncing_outline = YES;
+    for (NSString *group in drag_expanded_groups) {
+        if ([collapsed_groups containsObject:group]) [outline collapseItem:group];
+    }
+    [drag_expanded_groups removeAllObjects];
+    syncing_outline = was_syncing;
+}
+- (BOOL)wantsPeriodicDraggingUpdates { return YES; }
+- (NSDragOperation)updateSidebarDrop:(id<NSDraggingInfo>)sender commit:(BOOL)commit {
+    NSPasteboard *pasteboard = sender.draggingPasteboard;
+    BOOL tab = [pasteboard availableTypeFromArray:@[kitty_pane_drag_type(YES)]] != nil;
+    NSString *source = [pasteboard stringForType:kitty_pane_drag_type(tab)];
+    unsigned long long source_id = 0;
+    NSScanner *scanner = source ? [NSScanner scannerWithString:source] : nil;
+    if (!sender.draggingSource || ![scanner scanUnsignedLongLong:&source_id] || !scanner.isAtEnd || !source_id) {
+        [self clearSidebarDropPreview]; return NSDragOperationNone;
+    }
+    sidebar_drop_active = YES;
+    NSPoint point = [self convertPoint:sender.draggingLocation fromView:nil];
+    KittyAgentsOutlineView *view = nil;
+    if (!scroll_view.hidden && NSPointInRect(point, scroll_view.frame)) view = outline;
+    else if (!editor_scroll_view.hidden && NSPointInRect(point, editor_scroll_view.frame)) view = editor_outline;
+    [drop_preview removeFromSuperview];
+    if (!view) { [self clearSidebarDropTarget]; return NSDragOperationNone; }
+    if (!commit) {
+        NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:sender.draggingLocation modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:self.window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+        [view autoscroll:event];
+    }
+    NSPoint local = [view convertPoint:sender.draggingLocation fromView:nil];
+    NSInteger row = [view rowAtPoint:local];
+    id node = row >= 0 ? [view itemAtRow:row] : nil;
+    if ([node isKindOfClass:NSString.class]) {
+        if (![drag_hover_group isEqual:node]) {
+            [drag_hover_group release]; drag_hover_group = [node copy];
+            drag_hover_started = NSProcessInfo.processInfo.systemUptime;
+        } else if (!commit && ![view isItemExpanded:node] && NSProcessInfo.processInfo.systemUptime - drag_hover_started >= 0.55) {
+            BOOL was_syncing = syncing_outline; syncing_outline = YES;
+            [drag_expanded_groups addObject:node]; [view expandItem:node];
+            syncing_outline = was_syncing;
+        }
+        [self clearSidebarDropTarget];
+        return NSDragOperationNone; // A project/agent group is never a Tab target.
+    }
+    [drag_hover_group release]; drag_hover_group = nil;
+    unsigned long long target_id = [node isKindOfClass:KittyAgentsSidebarEntry.class] ? ((KittyAgentsSidebarEntry *)node)->identity.unsignedLongLongValue : ([node isKindOfClass:NSNumber.class] ? [node unsignedLongLongValue] : 0);
+    if (!target_id) { [self clearSidebarDropTarget]; return NSDragOperationNone; }
+    NSRect rect = [view rectOfRow:row];
+    CGFloat fraction = (local.y - NSMinY(rect)) / MAX(1, NSHeight(rect));
+    const char *position = fraction < 0.25 ? "before" : fraction > 0.75 ? "after" : "into";
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *result = global_state.boss ? PyObject_CallMethod(global_state.boss, "sidebar_pane_drop", "KKsKsO",
+        (unsigned long long)os_window_id, target_id, tab ? "tab" : "pane", source_id, position, commit ? Py_True : Py_False) : NULL;
+    BOOL accepted = result && PyObject_IsTrue(result) > 0;
+    Py_XDECREF(result);
+    if (PyErr_Occurred()) PyErr_Print();
+    PyGILState_Release(gil);
+    if (!accepted) { [self clearSidebarDropTarget]; return NSDragOperationNone; }
+    if (!commit) {
+        if (!drop_preview) drop_preview = [[KittySidebarDropPreview alloc] initWithFrame:NSZeroRect];
+        KittySidebarDropPreview *preview = (KittySidebarDropPreview *)drop_preview;
+        preview.frame = [self convertRect:rect fromView:view];
+        preview.insertion = strcmp(position, "into") != 0;
+        preview.after = strcmp(position, "after") == 0;
+        preview.caption = preview.insertion ? (tab ? (preview.after ? @"Move Tab after this Tab" : @"Move Tab before this Tab") :
+            (preview.after ? @"New Tab after this Tab" : @"New Tab before this Tab")) : @"Move pane into this Tab";
+        [self addSubview:preview positioned:NSWindowAbove relativeTo:nil]; [preview setNeedsDisplay:YES];
+    }
+    return NSDragOperationMove;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender { return [self updateSidebarDrop:sender commit:NO]; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender { return [self updateSidebarDrop:sender commit:NO]; }
+- (void)draggingExited:(id<NSDraggingInfo>)sender { (void)sender; [self clearSidebarDropPreview]; }
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender { return [self updateSidebarDrop:sender commit:NO] != NSDragOperationNone; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    BOOL accepted = [self updateSidebarDrop:sender commit:YES] != NSDragOperationNone;
+    [self clearSidebarDropPreview];
+    return accepted;
+}
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender { (void)sender; [self clearSidebarDropPreview]; }
 - (void)sendCommand:(NSString *)command windowID:(unsigned long long)window_id {
     if ([command isEqualToString:@"focus"] || [command isEqualToString:@"new_window"]) [self kittySidebarCancelNavigation];
     NSString *payload = [NSString stringWithFormat:@"%u:%llu:%@", os_window_id, window_id, command];
@@ -3010,6 +3835,8 @@ static NSColor *KittySidebarSeparatorColor(void) {
     unsigned long long window_id = editor ? ((KittyAgentsSidebarEntry *)node)->identity.unsignedLongLongValue : ([node isKindOfClass:[NSNumber class]] ? [node unsignedLongLongValue] : 0);
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Agent and sidebar actions"] autorelease];
     if (window_id && (editor || entries_by_id[node])) {
+        add_pane_arrangement_items(menu, window_id);
+        [menu addItem:[NSMenuItem separatorItem]];
         if (!editor) [self addMenuItemTo:menu title:@"Mark as Unread" command:"mark_unread" windowID:window_id];
         if (!editor) [self addMenuItemTo:menu title:@"Explain Agent State…" command:"diagnostics" windowID:window_id];
         [self addMenuItemTo:menu title:@"New Window Here" command:"new_window" windowID:window_id];
@@ -3225,8 +4052,8 @@ static NSColor *KittySidebarSeparatorColor(void) {
         }
         NSUInteger agent_count = 0;
         for (NSNumber *identity in entries_by_id) if (identity.unsignedLongLongValue) agent_count++;
-        agents_header.title = [NSString stringWithFormat:@"Agents: %lu agents · %lu groups(%@)",
-            (unsigned long)agent_count, (unsigned long)group_children.count, self.grouping ? self.grouping : @"tab"];
+        agents_header.title = [NSString stringWithFormat:@"Agents: %lu agents · %lu groups",
+            (unsigned long)agent_count, (unsigned long)group_children.count];
         agents_header.toolTip = agents_header.title;
         [self updateSectionHeaders];
         [self setFrameSize:self.frame.size];
@@ -3439,6 +4266,9 @@ static NSColor *KittySidebarSeparatorColor(void) {
     NSRectFillUsingOperation(NSMakeRect(rail_x, 0.0, rail_width, self.bounds.size.height), NSCompositingOperationSourceOver);
 }
 - (void)dealloc {
+    [self clearSidebarDropPreview];
+    [drop_preview release];
+    [drag_expanded_groups release];
     [sidebarFontFamily release];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [resize_indicator removeFromSuperview];
@@ -3804,6 +4634,18 @@ update_secure_input_menu_bar_indicator(BOOL enabled) {
     if (m.action_index < OPT(global_menu).count && OPT(global_menu.entries)) {
         set_cocoa_pending_action(USER_MENU_ACTION, OPT(global_menu).entries[m.action_index].definition);
     }
+}
+- (void)arrange_panes:(id)sender {
+    (void)sender;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(arrange_panes, NULL);
+    PyGILState_Release(gil);
+}
+- (void)undo_pane_move:(id)sender {
+    (void)sender;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    call_boss(undo_pane_move, NULL);
+    PyGILState_Release(gil);
 }
 
 PENDING(edit_config_file, PREFERENCES_WINDOW)
@@ -4542,6 +5384,9 @@ cocoa_create_global_menu(void) {
     MENU_ITEM(windowMenu, @"Show Next Tab", next_tab);
     MENU_ITEM(windowMenu, @"Show All Tabs", toggle_macos_tab_overview);
     [[windowMenu addItemWithTitle:@"Move Tab to New Window" action:@selector(detach_tab:) keyEquivalent:@""] setTarget:global_menu_target];
+    [windowMenu addItem:[NSMenuItem separatorItem]];
+    [[windowMenu addItemWithTitle:@"Arrange Panes…" action:@selector(arrange_panes:) keyEquivalent:@""] setTarget:global_menu_target];
+    [[windowMenu addItemWithTitle:@"Undo Pane Move" action:@selector(undo_pane_move:) keyEquivalent:@""] setTarget:global_menu_target];
     // These two have no kitty equivalent, so use AppKit's implementations. They
     // need allowsAutomaticWindowTabbing to stay on, which also makes AppKit
     // inject its own copies of the four items above; WindowMenuDelegate strips

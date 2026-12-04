@@ -21,6 +21,7 @@ from .base import BaseTest
 
 class Window:
     show_title_bar = False
+    pane_controls_visible = False
 
     def __init__(self, win_id, overlay_for=None, overlay_window_id=None):
         self.id = win_id
@@ -1593,7 +1594,8 @@ class TestFrameAlignment(BaseSplitGeometryTest):
             self.set_options({'tab_bar_style': 'hidden', 'window_title_bar_min_windows': 1, 'window_title_bar': position})
             for layout, windows in self.layouts():
                 self.stub_dimensions(layout, self.central, minimal=False)
-                layout(windows)
+                with patch('kitty.layout.base.is_macos', False):
+                    layout(windows)
                 frames = self.frames(windows)
                 with self.subTest(layout=layout.name, num=len(frames), position=position):
                     self.assertTrue(all(w.show_title_bar for w in windows))
@@ -1602,6 +1604,25 @@ class TestFrameAlignment(BaseSplitGeometryTest):
                         self.ae(g.compensatory.top if position == 'top' else g.compensatory.bottom, 0)
                     self.check_frames(frames, (1, 1, 1, 1), 2, self.central)
                     self.ae(len(layout.blank_rects), sum(len(tuple(blank_rects_for_window(g))) for _, _, g in frames))
+
+    def test_macos_native_buttons_do_not_reserve_terminal_title_rows(self):
+        for minimum, count, forced, visible in ((1, 1, False, True), (2, 1, False, False),
+                                               (2, 2, False, True), (0, 2, False, False), (0, 2, True, True)):
+            with self.subTest(minimum=minimum, count=count, forced=forced):
+                layout = create_layout(Splits)
+                windows = create_windows(layout, count)
+                self.stub_dimensions(layout, self.central)
+                self.set_options({'window_title_bar_min_windows': 0})
+                with patch('kitty.layout.base.is_macos', True):
+                    layout(windows)
+                geometries = {w.id: w.geometry for w in windows}
+                self.set_options({'window_title_bar_min_windows': minimum})
+                windows.force_show_title_bars = forced
+                with patch('kitty.layout.base.is_macos', True):
+                    layout(windows)
+                self.assertTrue(all(not w.show_title_bar for w in windows))
+                self.ae([w.pane_controls_visible for w in windows], [visible] * count)
+                self.ae({w.id: w.geometry for w in windows}, geometries)
 
     def test_collapse_window_margins(self):
         from unittest.mock import patch

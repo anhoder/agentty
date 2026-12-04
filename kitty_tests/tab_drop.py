@@ -89,6 +89,8 @@ class BossDropTest(BaseTest):
             window_id_map={},
             awaiting_window_drop=False,
             _hide_force_shown_title_bars=Mock(),
+            _pane_arrangement_history=Mock(),
+            _pane_arrangement_transaction=nullcontext,
         )
         for name in ('_update_drag_over', '_reset_drop_previews', '_sole_window_of_tab', '_tab_merge_target'):
             setattr(self.boss, name, partial(getattr(Boss, name), self.boss))
@@ -152,7 +154,8 @@ class TestTabDropClassification(BossDropTest):
         self.boss.show_error = Mock()
         Boss.on_drop(self.boss, 1, 5, True, 600, 10)
         self.boss.show_error.assert_called_once()
-        self.tm.finish_tab_drag_hover.assert_not_called()
+        self.tm.finish_tab_drag_hover.assert_called_once_with(restore_focus=True)
+        self.tm.finish_tab_drag_hover.reset_mock()
         self.tm.start_tab_drag = Mock()
         Boss.start_tab_drag(self.boss, 1, 0, b'', 0, 0)
         self.tm.finish_tab_drag_hover.assert_called_once_with(restore_focus=False)
@@ -163,21 +166,20 @@ class TestTabDropClassification(BossDropTest):
         self.ae(self.drop(600, 10), 'tab_drop')
         self.tm.finish_tab_drag_hover.assert_called_with(restore_focus=False)
 
-    def test_multi_window_tab_keeps_tab_behavior(self):
+    def test_multi_window_tab_body_drop_is_rejected(self):
         self.source.windows.num_groups = 2
-        self.ae(self.drag_move(600, 400)[0], (0, False, 600, 400))
-        self.ae(self.drop(600, 400), 'reorder')
-        self.boss._move_tab_to.assert_called_once_with(self.source)
-        self.source.os_window_id = 9
-        self.viewports[9] = Viewport(num_tabs=1)
-        self.ae(self.drop(600, 400), 'tab_drop')
-        self.tm.on_tab_drop.assert_called_once_with(600, 400)
+        for source_os_window_id in (1, 9):
+            self.source.os_window_id = source_os_window_id
+            self.ae(self.drag_move(600, 400)[0], (0, False, 600, 400))
+            self.ae(self.drop(600, 400), 'nothing')
+            self.boss._move_tab_to.assert_not_called()
+            self.tm.on_tab_drop.assert_not_called()
 
-    def test_tab_drop_into_self_keeps_tab_behavior(self):
+    def test_tab_drop_into_self_is_noop(self):
         self.tm.active_tab = self.source
         self.ae(self.drag_move(600, 400)[0], (0, False, 600, 400))
-        self.ae(self.drop(600, 400), 'reorder')
-        self.boss._move_tab_to.assert_called_once_with(self.source)
+        self.ae(self.drop(600, 400), 'nothing')
+        self.boss._move_tab_to.assert_not_called()
 
     def test_leaving_clears_previews(self):
         self.drag_move(600, 400)
@@ -217,6 +219,7 @@ class TestTabDropClassificationStability(BossDropTest):
     def test_drop_matches_preview_at_every_height(self):
         for y in range(0, self.viewport.height, 7):
             with self.subTest(y=y):
+                self.boss._finished_arrangement_drag = None
                 previewed_merge = self.drag_move(600, y)[0][1]
                 self.tm.on_window_drop.reset_mock(), self.tm.on_tab_drop.reset_mock()
                 self.boss._move_tab_to.reset_mock()
@@ -253,20 +256,10 @@ class TestWaylandDragFinish(BossDropTest):
                 self.tm.on_window_drop_move.assert_called_with()
                 self.boss._move_tab_to.assert_not_called()
 
-    def test_finish_uses_recorded_direction_for_whole_window_highlight(self):
-        # Quadrant 6 highlights the whole window (Stack and friends) but still inserts
-        # directionally, so the direction resolved when previewing must be the one used.
-        for direction in ('left', 'right', 'top', 'bottom'):
-            with self.subTest(direction=direction):
-                target = self.set_pending_target(6, direction)
-                self.finish()
-                self.boss._insert_window_in_direction.assert_called_with(self.window, target, direction)
-
-    def test_finish_moves_window_for_title_bar_target(self):
-        self.set_pending_target(5, None)
-        self.finish()
-        self.boss._move_window_to.assert_called_once_with(self.window, target_tab_id=2)
-        self.boss._insert_window_in_direction.assert_not_called()
+    def test_external_app_accepting_drag_does_not_detach(self):
+        for action, mime in ((1, ''), (0, 'text/plain')):
+            Boss.on_drag_source_finished(self.boss, True, False, mime, action, self.data, False, False)
+            self.boss._move_tab_to.assert_not_called()
 
     def test_multi_window_tab_is_not_merged(self):
         self.source.windows.num_groups = 2
@@ -275,19 +268,21 @@ class TestWaylandDragFinish(BossDropTest):
         self.boss._insert_window_in_direction.assert_not_called()
         self.boss._move_window_to.assert_not_called()
 
-    def test_internal_drop_finishes_before_data_arrives(self):
-        # glfw.c reports was_dropped=False while an internal drop destination exists, even for a
-        # successful drop, and the data can arrive after this callback.
-        target = self.set_pending_target(1, 'left')
+    def test_internal_source_completion_waits_for_destination_data(self):
+        self.set_pending_target(1, 'left')
         self.finish(was_dropped=False)
-        self.boss._insert_window_in_direction.assert_called_once_with(self.window, target, 'left')
+        self.boss._insert_window_in_direction.assert_not_called()
         self.boss._move_tab_to.assert_not_called()
+        self.drop(10, 400)
+        self.tm.on_window_drop.assert_called_once_with(10, 400, 10)
 
-    def test_internal_tab_reordering_is_preserved(self):
+    def test_internal_tab_reordering_waits_for_destination_data(self):
         self.tm.tab_being_dropped = SimpleNamespace()
         self.finish(was_dropped=False)
-        self.tm.on_tab_drop.assert_called_once_with(0, 0, bypass_move=True)
+        self.tm.on_tab_drop.assert_not_called()
         self.boss._move_tab_to.assert_not_called()
+        self.drop(600, 10)
+        self.tm.on_tab_drop.assert_called_once_with(600, 10)
 
     def test_completed_drop_is_not_detached_again(self):
         self.get_tab_being_dragged.return_value = (0, False)
@@ -412,6 +407,7 @@ class TestTabInsertionPreview(BaseTest):
                 tab_drop_insert_before=None,
                 tab_insertion_target_at=Mock(return_value=2),
                 window_drop_target_at=Mock(return_value=WindowDropTarget(before_tab_id=2)),
+                on_drag_motion=Mock(),
             ),
             tab_being_dropped=None,
             window_drag_target_tab_id=0,
@@ -422,6 +418,7 @@ class TestTabInsertionPreview(BaseTest):
             tab_drag_history_before_hover=(),
             active_tab_history=deque(),
             tab_bar_should_be_visible=True,
+            drag_tab_bar_overlay=False,
             tab_bar_hidden=False,
             mark_tab_bar_dirty=Mock(),
             layout_tab_bar=Mock(),
@@ -450,6 +447,7 @@ class TestTabInsertionPreview(BaseTest):
             tab_for_id=lambda tid: self.source if tid == 9 else tm.tab_for_id(tid),
             _move_tab_to=Mock(side_effect=move),
             _move_window_to=Mock(),
+            _pane_arrangement_transaction=nullcontext,
         )
         self.enterContext(patch('kitty.tabs.get_boss', return_value=self.boss))
         self.enterContext(patch('kitty.tabs.is_tab_bar_visible', return_value=True))
@@ -645,16 +643,20 @@ class TestWindowDropTabs(BaseTest):
 
     def setUp(self):
         super().setUp()
+        self.set_options({'macos_native_tabs': False})
         self.tabs = [self.make_tab(1, 2), self.make_tab(2), self.make_tab(3)]
         self.tm = tm = FakeTabs(
             tabs=self.tabs,
             active_tab_idx=0,
-            tab_bar=SimpleNamespace(window_drop_insert_before=None),
+            tab_bar=SimpleNamespace(window_drop_insert_before=None, on_drag_motion=Mock()),
             window_drag_target_tab_id=0,
             drag_hover=None,
             drag_hover_delay=0.6,
             window_drag_over_me=True,
             os_window_id=7,
+            tab_drag_focus_before_hover=0,
+            tab_drag_history_before_hover=(),
+            active_tab_history=deque(),
             mark_tab_bar_dirty=Mock(),
             set_drag_over_me=Mock(),
             _clear_force_show_title_bars=Mock(),
@@ -772,7 +774,10 @@ class TestWindowDropTabs(BaseTest):
             tm.tabs.append(new_tab)
             return new_tab
 
-        boss = SimpleNamespace(window_id_map={window.id: window}, _move_window_to=Mock(side_effect=move_window), _move_tab_to=Mock(side_effect=move_tab))
+        boss = SimpleNamespace(
+            window_id_map={window.id: window}, _move_window_to=Mock(side_effect=move_window), _move_tab_to=Mock(side_effect=move_tab),
+            _pane_arrangement_transaction=nullcontext,
+        )
         boss._sole_window_of_tab = partial(Boss._sole_window_of_tab, boss)
         with (
             patch('kitty.tabs.get_boss', return_value=boss),
@@ -825,6 +830,17 @@ class TestWindowDropTabs(BaseTest):
         boss._move_window_to.assert_called_once_with(window, target_tab_id=2)
         reorder.assert_not_called()
 
+    def test_new_tab_drop_in_native_mode_delegates_without_internal_tab_reorder(self):
+        for num_windows in (1, 2):
+            window = self.make_tab(9, num_windows).active_window
+            boss = SimpleNamespace(_move_window_to=Mock(), _move_tab_to=Mock())
+            with patch('kitty.tabs.is_macos', True), patch('kitty.tabs.get_options', return_value=SimpleNamespace(macos_native_tabs=True)), \
+                    patch('kitty.tabs.get_boss', return_value=boss):
+                self.tm._insert_window_as_tab(window, 2)
+            boss._move_window_to.assert_called_once_with(window, target_tab_id='new', target_os_window_id=7)
+            boss._move_tab_to.assert_not_called()
+            self.ae(self.tm.ids(), [1, 2, 3])
+
 
 class TestWindowDropTargets(BaseTest):
     "Drives the real TabManager drop handlers, whose hit testing is in OS Window coordinates"
@@ -854,6 +870,7 @@ class TestWindowDropTargets(BaseTest):
             window_being_dropped=None,
             window_drag_over_me=True,
             tab_bar_hidden=False,
+            tab_bar=SimpleNamespace(on_drag_motion=Mock()),
             _set_drag_target_tab=Mock(),
             _set_window_drop_tab_target=Mock(),
             _clear_force_show_title_bars=Mock(),
@@ -861,8 +878,9 @@ class TestWindowDropTargets(BaseTest):
             layout_tab_bar=Mock(),
             resize=Mock(),
             set_drag_over_me=Mock(),
+            _pane_drop_rectangle=Mock(return_value=(20, 40, 500, 400)),
         )
-        for name in ('_find_window_at', '_pointer_in_title_bar_of', '_drop_direction_for', '_set_drag_target_window', 'on_window_drop_move'):
+        for name in ('_find_window_at', '_drop_direction_for', '_set_drag_target_window', 'on_window_drop_move'):
             setattr(tm, name, partial(getattr(TabManager, name), tm))
         return tm, (central, tab_bar, central.right, central.bottom, 10, 20)
 
@@ -918,25 +936,22 @@ class TestWindowDropTargets(BaseTest):
         boss = self.make_boss(src, visible, hidden)
         with patch('kitty.fast_data_types.viewport_for_window', return_value=regions):
             self.assertIs(TabManager._find_window_at(tm, 500, 400), visible)
-        preview = self.drop_window(tm, regions, boss, 500, 400, 10)
+        preview = self.drop_window(tm, regions, boss, 10, 400, 10)
         self.ae(preview.window_id, 20)
         boss._insert_window_in_direction.assert_called_once()
         self.assertIs(boss._insert_window_in_direction.call_args.args[1], visible)
 
-    def test_whole_window_highlight_still_records_a_direction(self):
+    def test_non_spatial_layout_rejects_directional_body_drop(self):
         central = region(0, 30, 1000, 800)
         g = region(5, 35, 995, 795)
         dest = self.make_window(20, g)
         src = self.make_window(10, g)
         tm, regions = self.make_tab_manager([dest], central, region(0, 0, 1000, 30), mode=DragOverlayMode.full)
         boss = self.make_boss(src, dest)
-        for direction, (x, y) in self.edge_points(g).items():
-            with self.subTest(direction=direction):
-                boss._insert_window_in_direction.reset_mock()
-                tm.window_being_dropped = None
-                preview = self.drop_window(tm, regions, boss, x, y, 10)
-                self.ae((preview.quadrant, preview.direction), (6, direction))
-                boss._insert_window_in_direction.assert_called_once_with(src, dest, direction)
+        for x, y in self.edge_points(g).values():
+            self.assertIsNone(self.drop_window(tm, regions, boss, x, y, 10))
+        boss._insert_window_in_direction.assert_not_called()
+        boss._move_window_to.assert_not_called()
 
     def test_axis_layouts_restrict_the_direction(self):
         central = region(0, 30, 1000, 800)
@@ -968,27 +983,23 @@ class TestWindowDropTargets(BaseTest):
 
         tm._clear_force_show_title_bars = Mock(side_effect=clear)
 
-    def test_drop_on_temporarily_shown_title_bar_swaps(self):
+    def test_title_bar_edge_splits_instead_of_implicitly_swapping(self):
         central = region(0, 30, 1000, 800)
         tab = MagicMock()
         dest = self.make_window(20, region(5, 35, 995, 400), show_title_bar=True, tab=tab)
         src = self.make_window(10, region(5, 400, 995, 795), show_title_bar=True, tab=tab)
         tm, regions = self.make_tab_manager([dest, src], central, region(0, 0, 1000, 30))
-        self.hide_title_bar_on_clear(tm, dest, src)
         boss = self.make_boss(src, dest)
         preview = self.drop_window(tm, regions, boss, 500, 45, 10)
-        self.ae(preview.quadrant, 5)
-        tm._clear_force_show_title_bars.assert_called_once_with()
-        tab.swap_windows.assert_called_once_with(src, dest)
-        boss._insert_window_in_direction.assert_not_called()
+        self.ae((preview.quadrant, preview.direction), (3, 'top'))
+        tab.swap_windows.assert_not_called()
+        boss._insert_window_in_direction.assert_called_once_with(src, dest, 'top')
         boss._move_window_to.assert_not_called()
 
     def test_drop_direction_matches_preview_when_title_bars_hide(self):
         central = region(0, 30, 1000, 800)
         g = region(5, 35, 995, 795)
-        # just below the centre of the window with its title bar shown, and so above
-        # the centre once hiding the title bar moves the window down
-        x, y = (g.left + g.right) // 2, (g.top + g.bottom) // 2 + 5
+        x, y = (g.left + g.right) // 2, g.bottom - 5
         dest = self.make_window(20, g, show_title_bar=True)
         src = self.make_window(10, g)
         tm, regions = self.make_tab_manager([dest], central, region(0, 0, 1000, 30), mode=DragOverlayMode.axis_y)
@@ -998,17 +1009,47 @@ class TestWindowDropTargets(BaseTest):
         self.ae(preview.direction, 'bottom')
         boss._insert_window_in_direction.assert_called_once_with(src, dest, 'bottom')
 
-    def test_title_bar_hover_targets_the_whole_window(self):
+    def test_center_drop_previews_and_inserts_at_nearest_edge(self):
         central = region(0, 30, 1000, 800)
         g = region(5, 35, 995, 795)
-        dest = self.make_window(20, g, show_title_bar=True, tab=object())
-        src = self.make_window(10, g, tab=object())
+        dest, src = self.make_window(20, g), self.make_window(10, g)
+        points = ((400, 415, 'left'), (600, 415, 'right'), (500, 340, 'top'),
+                  (500, 490, 'bottom'), (500, 415, 'bottom'))
+        for x, y, direction in points:
+            with self.subTest(x=x, y=y):
+                tm, regions = self.make_tab_manager([dest], central, region(0, 0, 1000, 30))
+                boss = self.make_boss(src, dest)
+                preview = self.drop_window(tm, regions, boss, x, y, 10)
+                self.ae((preview.window_id, preview.direction), (20, direction))
+                boss._insert_window_in_direction.assert_called_once_with(src, dest, direction)
+                boss._move_window_to.assert_not_called()
+
+    def test_entire_target_pane_has_consistent_preview_and_commit(self):
+        central = region(0, 30, 1000, 800)
+        g = region(5, 35, 995, 795)
+        dest, src = self.make_window(20, g), self.make_window(10, g)
+        for mode, directions in ((DragOverlayMode.free, {'left', 'right', 'top', 'bottom'}),
+                                 (DragOverlayMode.axis_x, {'left', 'right'}),
+                                 (DragOverlayMode.axis_y, {'top', 'bottom'})):
+            tm, regions = self.make_tab_manager([dest], central, region(0, 0, 1000, 30), mode=mode)
+            boss = self.make_boss(src, dest)
+            for x in (6, 250, 400, 500, 600, 750, 994):
+                for y in (36, 225, 340, 415, 490, 605, 794):
+                    with self.subTest(mode=mode, x=x, y=y):
+                        boss._insert_window_in_direction.reset_mock()
+                        preview = self.drop_window(tm, regions, boss, x, y, 10)
+                        self.assertIsNotNone(preview)
+                        self.assertIn(preview.direction, directions)
+                        boss._insert_window_in_direction.assert_called_once_with(src, dest, preview.direction)
+
+    def test_insufficient_space_has_no_preview_or_commit(self):
+        central = region(0, 30, 1000, 800)
+        g = region(5, 35, 995, 795)
+        dest, src = self.make_window(20, g), self.make_window(10, g)
         tm, regions = self.make_tab_manager([dest], central, region(0, 0, 1000, 30))
-        tm.active_tab.id = 7
+        tm._pane_drop_rectangle.return_value = None
         boss = self.make_boss(src, dest)
-        preview = self.drop_window(tm, regions, boss, 500, g.top + 5, 10)
-        self.ae((preview.quadrant, preview.direction), (5, None))
-        boss._move_window_to.assert_called_once_with(src, target_tab_id=7)
+        self.assertIsNone(self.drop_window(tm, regions, boss, 10, 400, 10))
         boss._insert_window_in_direction.assert_not_called()
 
 
@@ -1089,7 +1130,9 @@ class TestWindowAttach(BaseTest):
         dest = SimpleNamespace(attach_windows=Mock(), make_active=Mock())
         pane = SimpleNamespace(tabref=lambda: source)
         target = SimpleNamespace(tabref=lambda: dest)
-        boss = SimpleNamespace(suppress_focus_change_events=nullcontext, _cleanup_tab_after_window_removal=Mock())
+        boss = SimpleNamespace(
+            suppress_focus_change_events=nullcontext, _pane_arrangement_transaction=nullcontext, _cleanup_tab_after_window_removal=Mock(),
+        )
         for direction, horizontal, after in (('left', True, False), ('right', True, True), ('top', False, False), ('bottom', False, True)):
             with self.subTest(direction=direction):
                 Boss._insert_window_in_direction(boss, pane, target, direction)
@@ -1105,7 +1148,7 @@ class TestWindowAttach(BaseTest):
         tab = SimpleNamespace(current_layout=layout, windows=windows, relayout=Mock())
         window, dest_window = windows.id_map[3], windows.id_map[1]
         window.tabref = dest_window.tabref = lambda: tab
-        boss = SimpleNamespace(suppress_focus_change_events=nullcontext)
+        boss = SimpleNamespace(suppress_focus_change_events=nullcontext, _pane_arrangement_transaction=nullcontext)
         Boss._insert_window_in_direction(boss, window, dest_window, 'top')
         src_gid = windows.group_for_window(window).id
         pair = layout.pairs_root.pair_for_window(src_gid)

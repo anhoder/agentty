@@ -8,7 +8,7 @@ from kitty.types import WindowGeometry
 from kitty.typing_compat import EdgeLiteral, WindowType
 from kitty.window_list import WindowGroup, WindowList
 
-from .base import Layout, lgd, outer_region_of
+from .base import DragOverlayMode, Layout, lgd, outer_region_of
 
 PaneSwitcherRow = tuple[int, str, tuple[float, float, float, float], tuple[int, int, int, int]]
 
@@ -21,6 +21,7 @@ class PreviewWindow:
         self.geometry = window.geometry
         self.is_visible_in_layout = window.is_visible_in_layout
         self.show_title_bar = window.show_title_bar
+        self.pane_controls_visible = getattr(window, 'pane_controls_visible', False)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self.window, name)
@@ -30,6 +31,9 @@ class PreviewWindow:
 
     def set_visible_in_layout(self, visible: bool) -> None:
         self.is_visible_in_layout = visible
+
+    def focus_changed(self, focused: bool) -> None:
+        pass
 
 
 def preview_windows(windows: WindowList) -> WindowList:
@@ -101,3 +105,34 @@ def pane_switcher_rows(windows: WindowList, layout: Layout | None) -> list[PaneS
     finally:
         vars(lgd).clear()
         vars(lgd).update(saved_globals)
+
+
+def pane_drop_rectangle(
+    windows: WindowList, layout: Layout, window: WindowType, target: WindowType, direction: EdgeLiteral,
+) -> tuple[int, int, int, int] | None:
+    """Highlight one edge of the current target pane, never a future reflowed layout."""
+    if window is target or layout.only_active_window_visible or not target.is_visible_in_layout:
+        return None
+    target_group = windows.group_for_window(target)
+    if target_group is None or target_group.dock is not None:
+        return None
+    source_group = windows.group_for_window(window) if window.id in windows.id_map else None
+    if source_group is not None and (source_group is target_group or source_group.dock is not None):
+        return None
+    horizontal = direction in ('left', 'right')
+    mode = layout.drag_overlay_mode
+    if mode is DragOverlayMode.full or (mode is DragOverlayMode.axis_x and not horizontal) or (mode is DragOverlayMode.axis_y and horizontal):
+        return None
+    g = target.geometry
+    if (horizontal and g.xnum < 2) or (not horizontal and g.ynum < 2 * (1 + int(target.show_title_bar))):
+        return None
+    left, top, right, bottom = g.left, g.top, g.right, g.bottom
+    if direction == 'left':
+        right = (left + right) // 2
+    elif direction == 'right':
+        left = (left + right) // 2
+    elif direction == 'top':
+        bottom = (top + bottom) // 2
+    else:
+        top = (top + bottom) // 2
+    return (left, top, right, bottom) if right > left and bottom > top else None

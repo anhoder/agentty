@@ -781,7 +781,7 @@ class Options:
     window_title_bar_align: choices_for_window_title_bar_align = 'center'
     window_title_bar_inactive_background: kitty.fast_data_types.Color | None = None
     window_title_bar_inactive_foreground: kitty.fast_data_types.Color | None = None
-    window_title_bar_min_windows: int = 0
+    window_title_bar_min_windows: int = 1
     window_title_template: str = '{fmt.fg.red}{bell_symbol}{activity_symbol}{fmt.fg.window}{progress_percent}{title}'
     window_title_watermark: choices_for_window_title_watermark = 'none'
     window_title_watermark_color: int = 0

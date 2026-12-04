@@ -902,7 +902,8 @@ os_window_regions(const OSWindow *os_window, Region *central, Region *tab_bar) {
         unsigned width = cols * os_window->fonts_data->fcm.cell_width;
         central->left = MIN((long)width, (long)os_window->viewport_width);
     }
-    if (!OPT(tab_bar_hidden) && os_window->num_tabs && !os_window->has_too_few_tabs) {
+    Region original_central = *central;
+    if ((!OPT(tab_bar_hidden) || os_window->tab_bar_overlay) && os_window->num_tabs && !os_window->has_too_few_tabs) {
         long margin_outer = pt_to_px_for_os_window(OPT(tab_bar_margin_height.outer), os_window);
         long margin_inner = pt_to_px_for_os_window(OPT(tab_bar_margin_height.inner), os_window);
         long available_width = central->right - central->left;
@@ -961,6 +962,7 @@ os_window_regions(const OSWindow *os_window, Region *central, Region *tab_bar) {
     } else {
         zero_at_ptr(tab_bar);
     }
+    if (os_window->tab_bar_overlay) *central = original_central;
 }
 
 void
@@ -1306,19 +1308,32 @@ PYWRAP1(set_tab_bar_render_data) {
 PYWRAP1(set_window_drag_overlay) {
     id_type os_window_id, tab_id, window_id;
     int quadrant;
-    PA("KKKi", &os_window_id, &tab_id, &window_id, &quadrant);
-    WITH_WINDOW(os_window_id, tab_id, window_id)
-    Screen *s = window->render_data.screen;
-    if (s) {
-        if (quadrant == 0) {
+    Region rectangle = {0};
+    PA("KKKi|IIII", &os_window_id, &tab_id, &window_id, &quadrant,
+        &rectangle.left, &rectangle.top, &rectangle.right, &rectangle.bottom);
+    WITH_OS_WINDOW(os_window_id)
+    os_window->pane_drop_preview.active = false;
+    for (unsigned t = 0; t < os_window->num_tabs; t++) {
+        Tab *tab = os_window->tabs + t;
+        if (tab->id != tab_id) continue;
+        for (unsigned i = 0; i < tab->num_windows; i++) {
+            Window *window = tab->windows + i;
+            if (window->id != window_id || !window->render_data.screen) continue;
+            Screen *s = window->render_data.screen;
             s->start_drag_overlay_at = 0;
             s->drag_overlay_quadrant = 0;
-        } else if (s->drag_overlay_quadrant != (uint8_t)quadrant) {
-            s->start_drag_overlay_at = monotonic();
-            s->drag_overlay_quadrant = (uint8_t)quadrant;
+            if (quadrant && rectangle.right > rectangle.left && rectangle.bottom > rectangle.top) {
+                os_window->pane_drop_preview.active = true;
+                os_window->pane_drop_preview.rectangle = rectangle;
+                os_window->pane_drop_preview.color = OPT(active_border_color);
+            }
+            break;
         }
+        break;
     }
-    END_WITH_WINDOW
+    os_window->needs_render = true;
+    request_tick_callback();
+    END_WITH_OS_WINDOW
     Py_RETURN_NONE;
 }
 
@@ -1330,6 +1345,20 @@ PYWRAP1(set_window_title_bar_render_data) {
     WITH_WINDOW(os_window_id, tab_id, window_id)
     init_window_render_data(&window->window_title_render_data, g, screen);
     screen->reload_all_gpu_data = true;
+    END_WITH_WINDOW
+    Py_RETURN_NONE;
+}
+
+PYWRAP1(set_window_pane_controls_visible) {
+    id_type os_window_id, tab_id, window_id;
+    int visible;
+    PA("KKKp", &os_window_id, &tab_id, &window_id, &visible);
+    WITH_WINDOW(os_window_id, tab_id, window_id)
+    if (window->pane_controls_visible != (bool)visible) {
+        window->pane_controls_visible = visible;
+        osw->needs_render = true;
+        request_tick_callback();
+    }
     END_WITH_WINDOW
     Py_RETURN_NONE;
 }
@@ -1489,10 +1518,11 @@ PYWRAP1(set_os_window_chrome) {
 
 PYWRAP1(mark_tab_bar_dirty) {
     id_type os_window_id;
-    int should_be_shown;
-    PA("Kp", &os_window_id, &should_be_shown);
+    int should_be_shown, overlay = 0;
+    PA("Kp|p", &os_window_id, &should_be_shown, &overlay);
     WITH_OS_WINDOW(os_window_id)
     os_window->has_too_few_tabs = !should_be_shown;
+    os_window->tab_bar_overlay = overlay;
     os_window->tab_bar_data_updated = false;
     // This can be called outside the main loop tick, so ensure the tab bar is redrawn
     request_tick_callback();
@@ -2285,8 +2315,17 @@ get_tab_being_dragged(PyObject *self UNUSED, PyObject *args UNUSED) {
 #define wbd global_state.window_being_dragged
 static PyObject *
 set_window_being_dragged(PyObject *self UNUSED, PyObject *args) {
+    const id_type previous_id = wbd.id;
+    const bool previous_started = wbd.drag_started;
     zero_at_ptr(&wbd);
     if (!PyArg_ParseTuple(args, "|Kpdd", &wbd.id, &wbd.drag_started, &wbd.x, &wbd.y)) return NULL;
+    if (previous_id != wbd.id || previous_started != wbd.drag_started) {
+        OSWindow *previous = previous_id ? os_window_for_kitty_window(previous_id) : NULL;
+        OSWindow *current = wbd.id ? os_window_for_kitty_window(wbd.id) : NULL;
+        if (previous) previous->needs_render = true;
+        if (current) current->needs_render = true;
+        if (previous || current) request_tick_callback();
+    }
     Py_RETURN_NONE;
 }
 
@@ -2367,6 +2406,7 @@ static PyMethodDef module_methods[] = {
     MW(set_tab_layout_name, METH_VARARGS),
     MW(set_tab_bar_render_data, METH_VARARGS),
     MW(set_window_title_bar_render_data, METH_VARARGS),
+    MW(set_window_pane_controls_visible, METH_VARARGS),
     MW(set_window_render_data, METH_VARARGS),
     MW(set_window_drag_overlay, METH_VARARGS),
     MW(set_window_padding, METH_VARARGS),

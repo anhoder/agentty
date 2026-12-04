@@ -1687,31 +1687,42 @@ draw_visual_bell(const UIRenderData *ui) {
     draw_visual_bell_flash(intensity, get_flash_color(screen));
 }
 
-static void
-draw_drag_preview_overlay(const UIRenderData *ui) {
-    const Screen *screen = ui->screen;
-    if (!screen->start_drag_overlay_at || !screen->drag_overlay_quadrant) return;
-    const monotonic_t elapsed = monotonic() - screen->start_drag_overlay_at;
-    const monotonic_t fade_ms = ms_to_monotonic_t(150ll);
-    float intensity = elapsed >= fade_ms ? 1.0f : (float)elapsed / (float)fade_ms;
-    GLfloat left = -1.f, top = 1.f, right = 1.f, bottom = -1.f;
-    switch (screen->drag_overlay_quadrant) {
-        case 1: right = 0.f; break;  // left half
-        case 2: left = 0.f; break;   // right half
-        case 3: bottom = 0.f; break; // top half
-        case 4: top = 0.f; break;    // bottom half
-        case 5: break;               // full window + title bar highlight (title bar hover)
-        case 6: break;               // full window, no title bar highlight (body hover)
-        default: return;
+void
+draw_pane_drop_preview(OSWindow *os_window) {
+    if (!os_window->pane_drop_preview.active) return;
+    const Region r = os_window->pane_drop_preview.rectangle;
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    Viewport rect = {.left = r.left, .top = r.top, .width = r.right - r.left, .height = r.bottom - r.top};
+    const unsigned inset = MIN(4u, MIN(rect.width, rect.height) / 4u);
+    rect.left += inset;
+    rect.top += inset;
+    rect.width -= 2 * inset;
+    rect.height -= 2 * inset;
+    const color_type color = os_window->pane_drop_preview.color;
+    const bool srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    draw_rounded_rect(rect, os_window->viewport_height, 2.f, MIN(6u, MIN(rect.width, rect.height) / 2u),
+                      0.f, color, color, 0.22f, color, 0.f, 0.f);
+    if (!srgb) glDisable(GL_FRAMEBUFFER_SRGB);
+}
+
+void
+draw_pane_drag_source(OSWindow *os_window) {
+    if (!global_state.window_being_dragged.drag_started || !global_state.window_being_dragged.id ||
+        os_window->active_tab >= os_window->num_tabs) return;
+    const Tab *tab = os_window->tabs + os_window->active_tab;
+    for (unsigned i = 0; i < tab->num_windows; i++) {
+        const Window *window = tab->windows + i;
+        if (window->id != global_state.window_being_dragged.id || !window->visible) continue;
+        const WindowGeometry g = window->render_data.geometry;
+        if (g.right <= g.left || g.bottom <= g.top) return;
+        Viewport rect = {.left = g.left, .top = g.top, .width = g.right - g.left, .height = g.bottom - g.top};
+        const bool srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        glEnable(GL_FRAMEBUFFER_SRGB);
+        draw_rounded_rect(rect, os_window->viewport_height, 0.f, 0, 0.f, 0x737373, 0x737373, 0.55f, 0x737373, 0.f, 0.f);
+        if (!srgb) glDisable(GL_FRAMEBUFFER_SRGB);
+        return;
     }
-    bind_program(TINT_PROGRAM);
-    float a = intensity * 0.25f;
-    color_type hint = get_flash_color(screen);
-#define C(shift) (srgb_color((hint >> shift) & 0xFF) * a)
-    glUniform4f(program_uniform_location(TINT_PROGRAM, "tint_color"), C(16), C(8), C(0), a);
-#undef C
-    glUniform4f(program_uniform_location(TINT_PROGRAM, "edges"), left, top, right, bottom);
-    draw_quad(true, 0);
 }
 
 static bool
@@ -2773,7 +2784,6 @@ draw_cells_with_layers(const UIRenderData *ui, ssize_t vao_idx) {
     if (ui->is_preview) return;
 
     draw_visual_bell(ui);
-    draw_drag_preview_overlay(ui);
     draw_progress_bar(ui);
     draw_scrollbar(ui);
     draw_hyperlink_target(ui);

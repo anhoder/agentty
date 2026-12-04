@@ -46,6 +46,9 @@ class OSWindowTab:
         self.tm = tm
         self.os_window_id = tm.os_window_id
         self.current_layout = make_layout(Tall)
+        self.sidebar_id = f'tab-{tab_id}'
+        self._used_layouts = {'tall': self.current_layout}
+        self.restore_sidebar_id = lambda value: setattr(self, 'sidebar_id', value)
         self.windows = WindowList(self, tm.os_window_docks)
         for wid in window_ids:
             self.current_layout.add_window(self.windows, CountingWindow(wid))

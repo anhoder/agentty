@@ -324,6 +324,7 @@ typedef struct Window {
     double font_size_in_pts;
     bool font_size_override;
     bool visible;
+    bool pane_controls_visible;
     bool animation_content_dirty;
     PyObject *title;
     WindowRenderData render_data;
@@ -682,6 +683,13 @@ typedef struct OSWindow {
     PaneAnimation pane_animation;
     unsigned keep_rendering_till_swap;
     WindowRenderData tab_bar_render_data;
+    // Drag-only navigation overlays the content instead of resizing live terminals.
+    bool tab_bar_overlay;
+    struct {
+        Region rectangle;
+        color_type color;
+        bool active;
+    } pane_drop_preview;
     struct {
         color_type left, right;
     } tab_bar_edge_color;
@@ -895,6 +903,8 @@ void os_window_regions(const OSWindow *, Region *main, Region *tab_bar);
 bool drag_scroll(Window *, OSWindow *);
 void draw_borders(ssize_t vao_idx, unsigned int num_border_rects, BorderRect *rect_buf, bool rect_data_is_dirty, color_type, unsigned int, bool, OSWindow *w);
 void draw_rounded_borders(BorderRects *, color_type, unsigned int, bool, OSWindow *);
+void draw_pane_drop_preview(OSWindow *);
+void draw_pane_drag_source(OSWindow *);
 ssize_t create_cell_vao(void);
 ssize_t create_border_vao(void);
 void bind_shader_globals_to_current_context(void);

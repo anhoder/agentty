@@ -36,12 +36,206 @@
 #import <objc/runtime.h>
 #include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <string.h>
 #include <assert.h>
 
 #define debug debug_rendering
 
 #define UTI_ROUNDTRIP_PREFIX @"uti-is-typical-apple-nih."
+
+static NSPanel *pane_detach_preview = nil;
+static NSRect pane_detach_rect;
+static bool pane_detach_placement_pending;
+static const void *pane_detach_placement_key = &pane_detach_placement_key;
+static GLFWid pane_drag_destination_window_id;
+
+typedef enum { NO_ARRANGEMENT_DRAG, PANE_ARRANGEMENT_DRAG, TAB_ARRANGEMENT_DRAG } PaneArrangementDrag;
+
+static PaneArrangementDrag
+pane_arrangement_drag_type(void) {
+    char pane[80], tab[80];
+    snprintf(pane, sizeof(pane), "application/net.kovidgoyal.kitty-window-%d", getpid());
+    snprintf(tab, sizeof(tab), "application/net.kovidgoyal.kitty-tab-%d", getpid());
+    for (size_t i = 0; i < _glfw.drag.item_count; i++) {
+        const char *mime = _glfw.drag.items[i].mime_type;
+        if (!strcmp(mime, pane)) return PANE_ARRANGEMENT_DRAG;
+        if (!strcmp(mime, tab)) return TAB_ARRANGEMENT_DRAG;
+    }
+    return NO_ARRANGEMENT_DRAG;
+}
+
+// Resolve our real windows rather than Window Server drag-image panels.
+static _GLFWwindow *
+pane_drag_window_at_point(NSPoint point) {
+    for (_GLFWwindow *window = _glfw.windowListHead; window; window = window->next) {
+        NSWindow *native = window->ns.object;
+        if (!native || native.miniaturized) continue;
+        bool visible = native.visible && native.onActiveSpace;
+        for (NSWindow *tab in native.tabbedWindows) visible |= tab.visible && !tab.miniaturized && tab.onActiveSpace;
+        if (visible && NSPointInRect(point, native.frame)) return window;
+    }
+    return NULL;
+}
+
+static void hide_pane_detach_preview(void);
+
+static void
+set_pane_drag_destination(_GLFWwindow *window, bool active) {
+    if (!pane_arrangement_drag_type()) return;
+    if (active) {
+        pane_drag_destination_window_id = window->id;
+        hide_pane_detach_preview();
+    } else if (pane_drag_destination_window_id == window->id) pane_drag_destination_window_id = 0;
+}
+
+// Window-server coordinates are top-left relative to the primary display.
+// Ignore all our helper panels, not just the drag image's usual window level.
+static bool
+pane_drag_is_over_detach_target(NSPoint point, bool pane_drag) {
+    _GLFWwindow *destination = pane_drag_window_at_point(point);
+    if (!destination) pane_drag_destination_window_id = 0;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!primary) return false;
+    CGPoint location = CGPointMake(point.x, NSMaxY(primary.frame) - point.y);
+    CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!windows) return false;
+    bool can_detach = destination == NULL;
+    for (NSDictionary *info in (NSArray *)windows) {
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)info[(id)kCGWindowBounds], &bounds) || !CGRectContainsPoint(bounds, location)) continue;
+        if ([info[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
+        NSInteger layer = [info[(id)kCGWindowLayer] integerValue];
+        if (layer <= CGWindowLevelForKey(kCGDesktopIconWindowLevelKey)) continue;
+        int owner = [info[(id)kCGWindowOwnerPID] intValue];
+        if (owner == getpid()) {
+            NSInteger number = [info[(id)kCGWindowNumber] integerValue];
+            bool real_window = false;
+            for (_GLFWwindow *window = _glfw.windowListHead; window; window = window->next) {
+                NSWindow *native = window->ns.object;
+                if (native.windowNumber == number && !native.miniaturized && native.onActiveSpace && NSPointInRect(point, native.frame)) {
+                    real_window = true; break;
+                }
+            }
+            if (!real_window) continue;
+        }
+        // Panes can still detach over other applications; whole tabs cannot.
+        can_detach = pane_drag && owner != getpid();
+        break;
+    }
+    CFRelease(windows);
+    return can_detach;
+}
+
+static bool
+route_native_pane_drag(NSPoint point, bool commit) {
+    PaneArrangementDrag kind = pane_arrangement_drag_type();
+    _GLFWwindow *source = _glfwWindowForId(_glfw.drag.window_id);
+    SEL selector = NSSelectorFromString(@"kittyUpdatePaneTabDragAtScreenPoint:sourceKind:sourceID:commit:");
+    NSWindow *native = source ? source->ns.object : nil;
+    if (!kind || ![native respondsToSelector:selector]) return false;
+    for (size_t i = 0; i < _glfw.drag.item_count; i++) {
+        const GLFWDragSourceItem *item = &_glfw.drag.items[i];
+        char mime[80];
+        snprintf(mime, sizeof(mime), "application/net.kovidgoyal.kitty-%s-%d", kind == PANE_ARRANGEMENT_DRAG ? "window" : "tab", getpid());
+        if (strcmp(item->mime_type, mime) || !item->optional_data || !item->data_size) continue;
+        unsigned long long identifier = 0;
+        for (size_t j = 0; j < item->data_size; j++) {
+            unsigned char digit = item->optional_data[j];
+            if (digit < '0' || digit > '9' || identifier > (ULLONG_MAX - (digit - '0')) / 10) return false;
+            identifier = identifier * 10 + digit - '0';
+        }
+        if (!identifier) return false;
+        BOOL (*update)(id, SEL, NSPoint, NSInteger, uint64_t, BOOL) =
+            (BOOL (*)(id, SEL, NSPoint, NSInteger, uint64_t, BOOL))[native methodForSelector:selector];
+        return update(native, selector, point, kind, identifier, commit);
+    }
+    return false;
+}
+
+static void
+clear_native_pane_drag(void) {
+    _GLFWwindow *source = _glfwWindowForId(_glfw.drag.window_id);
+    if (!source) source = _glfw.windowListHead;
+    NSWindow *native = source ? source->ns.object : nil;
+    SEL selector = NSSelectorFromString(@"kittyClearPaneTabDrag");
+    if ([native respondsToSelector:selector]) [native performSelector:selector];
+}
+
+@interface GLFWPaneDetachPreviewView : NSView
+@end
+@implementation GLFWPaneDetachPreviewView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect rect = NSInsetRect(self.bounds, 2, 2);
+    [[NSColor.windowBackgroundColor colorWithAlphaComponent:0.88] setFill];
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:8 yRadius:8];
+    [path fill]; [NSColor.controlAccentColor setStroke]; path.lineWidth = 2;
+    CGFloat dash[] = {8, 5}; [path setLineDash:dash count:2 phase:0]; [path stroke];
+    NSString *caption = @"Release to move to a new window · Esc to cancel";
+    NSDictionary *attrs = @{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], NSForegroundColorAttributeName:NSColor.labelColor};
+    NSSize size = [caption sizeWithAttributes:attrs];
+    [caption drawAtPoint:NSMakePoint(MAX(12, (NSWidth(rect) - size.width) / 2), NSHeight(rect) - size.height - 18) withAttributes:attrs];
+}
+@end
+
+static void
+hide_pane_detach_preview(void) {
+    [pane_detach_preview orderOut:nil];
+}
+
+static NSRect
+pane_drag_detach_rect(NSPoint point, NSSize size, NSRect available) {
+    size.width = MIN(size.width, NSWidth(available)); size.height = MIN(size.height, NSHeight(available));
+    return NSMakeRect(MIN(MAX(point.x - size.width / 2, NSMinX(available)), NSMaxX(available) - size.width),
+        MIN(MAX(point.y - size.height + 28, NSMinY(available)), NSMaxY(available) - size.height), size.width, size.height);
+}
+
+static void
+set_pane_detach_placement(NSWindow *window) {
+    if (!pane_detach_placement_pending) return;
+    [window setFrame:pane_detach_rect display:NO];
+    objc_setAssociatedObject(window, pane_detach_placement_key, [NSValue valueWithRect:pane_detach_rect], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static bool
+restore_pane_detach_placement(NSWindow *window) {
+    NSValue *placement = objc_getAssociatedObject(window, pane_detach_placement_key);
+    if (!placement) return false;
+    [window setFrame:placement.rectValue display:NO];
+    objc_setAssociatedObject(window, pane_detach_placement_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return true;
+}
+
+static bool
+update_pane_detach_preview(NSPoint point) {
+    PaneArrangementDrag type = pane_arrangement_drag_type();
+    _GLFWwindow *source = _glfwWindowForId(_glfw.drag.window_id);
+    if (!type || !source || NSPointInRect(point, [source->ns.object frame]) ||
+        !pane_drag_is_over_detach_target(point, type == PANE_ARRANGEMENT_DRAG)) {
+        hide_pane_detach_preview(); return false;
+    }
+    NSScreen *screen = nil;
+    for (NSScreen *candidate in NSScreen.screens) if (NSPointInRect(point, candidate.frame)) { screen = candidate; break; }
+    if (!screen) { hide_pane_detach_preview(); return false; }
+    NSRect available = screen.visibleFrame;
+    NSSize size = [source->ns.object frame].size;
+    pane_detach_rect = pane_drag_detach_rect(point, size, available);
+    if (!pane_detach_preview) {
+        pane_detach_preview = [[NSPanel alloc] initWithContentRect:pane_detach_rect
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+        pane_detach_preview.releasedWhenClosed = NO;
+        pane_detach_preview.ignoresMouseEvents = YES;
+        pane_detach_preview.hidesOnDeactivate = NO;
+        pane_detach_preview.opaque = NO; pane_detach_preview.backgroundColor = NSColor.clearColor;
+        pane_detach_preview.hasShadow = NO; pane_detach_preview.level = NSFloatingWindowLevel;
+        pane_detach_preview.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+        pane_detach_preview.contentView = [[[GLFWPaneDetachPreviewView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)] autorelease];
+    }
+    [pane_detach_preview setFrame:pane_detach_rect display:YES];
+    [pane_detach_preview orderFrontRegardless];
+    return true;
+}
 
 
 @interface NSView (GLFWSidebarTextInput)
@@ -1690,6 +1884,7 @@ file_promise_is_for_a_file(NSFilePromiseReceiver *receiver, bool from_self) {
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    set_pane_drag_destination(window, true);
     const NSRect contentRect = [window->ns.view frame];
     const NSPoint pos = [sender draggingLocation];
     double xpos = pos.x;
@@ -1769,6 +1964,7 @@ file_promise_is_for_a_file(NSFilePromiseReceiver *receiver, bool from_self) {
 }
 
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    set_pane_drag_destination(window, true);
     if (!window->ns.drop_data.mimes_count) return NSDragOperationNone;
     const NSRect contentRect = [window->ns.view frame];
     const NSPoint pos = [sender draggingLocation];
@@ -1792,6 +1988,7 @@ file_promise_is_for_a_file(NSFilePromiseReceiver *receiver, bool from_self) {
 }
 
 - (void)draggingExited:(id<NSDraggingInfo>)sender {
+    set_pane_drag_destination(window, false);
     bool from_self = ([sender draggingSource] != nil);
     _GLFWDropData *d = &window->ns.drop_data;
     if (reset_drop_copy_mimes(d)) {
@@ -1856,6 +2053,7 @@ build_uri_list(_GLFWDropData *d) {
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    set_pane_drag_destination(window, true);
     free_in_progress_drop_data(window);
     if (!window->ns.drop_data.drag_accepted) return NO;
     const NSRect contentRect = [window->ns.view frame];
@@ -2031,6 +2229,7 @@ build_uri_list(_GLFWDropData *d) {
 }
 
 - (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+    set_pane_drag_destination(window, false);
 }
 
 void
@@ -2657,8 +2856,9 @@ _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
     self = [super initWithContentRect:contentRect styleMask:style backing:backingStoreType defer:NO];
     if (self != nil) {
         glfw_window = initWindow;
-        extern bool native_tabs_enabled;
-        self.tabbingMode = native_tabs_enabled ? NSWindowTabbingModeAutomatic : NSWindowTabbingModeDisallowed;
+        // Only an explicit parent merge may create a native tab. Automatic
+        // tabbing can otherwise regroup a detached or newly requested window.
+        self.tabbingMode = NSWindowTabbingModeDisallowed;
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
         [center addObserver:self selector:@selector(screenParametersDidChange:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     }
@@ -2909,6 +3109,9 @@ _glfwPlatformCreateWindow(
         acquireMonitor(window);
     }
 
+    // DPI probes can create temporary hidden windows before the real one.
+    // Keep the placement available throughout the synchronous drag callback.
+    set_pane_detach_placement(window->ns.object);
     return true;
 }
 
@@ -3373,7 +3576,8 @@ void
 _glfwPlatformShowWindow(_GLFWwindow *window, bool move_to_active_screen) {
     const bool is_background = window->ns.layer_shell.is_active && window->ns.layer_shell.config.type == GLFW_LAYER_SHELL_BACKGROUND;
     NSWindow *nw = window->ns.object;
-    if (move_to_active_screen) {
+    bool has_detach_placement = restore_pane_detach_placement(nw);
+    if (move_to_active_screen && !has_detach_placement) {
         NSScreen *current_screen = screen_for_window_center(window);
         NSScreen *target_screen = active_screen();
         if (!is_same_screen(current_screen, target_screen)) {
@@ -4447,6 +4651,10 @@ glfwCocoaMergeWindowIntoTabs(GLFWwindow *w, GLFWwindow *parent_w) {
         NSWindow *child = window->ns.object;
         NSWindow *parent = parent_window->ns.object;
         if (child && parent && child != parent) {
+            if (native_tabs_enabled) {
+                parent.tabbingMode = NSWindowTabbingModeAutomatic;
+                child.tabbingMode = NSWindowTabbingModeAutomatic;
+            }
             [parent addTabbedWindow:child ordered:NSWindowAbove];
             // AppKit updates the tab bar and content frame on the next run-loop
             // iteration. Refresh both windows after that update so the native
@@ -4752,7 +4960,9 @@ static NSMutableArray<GLFWFilePromiseProviderDelegate *> *file_promise_providers
 @implementation GLFWDraggingSource
 - (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     (void)session;
-    (void)context;
+    // Arrangement payloads are private to this process. An outside pane drop
+    // creates our own OS window; it must not transfer terminal data to an app.
+    if (context == NSDraggingContextOutsideApplication && pane_arrangement_drag_type()) return NSDragOperationNone;
     // Return the operation based on the stored drag operations bitfield
     NSDragOperation ops = NSDragOperationCopy;
     int q = _glfw.drag.operations;
@@ -4766,12 +4976,17 @@ static NSMutableArray<GLFWFilePromiseProviderDelegate *> *file_promise_providers
     (void)session;
     debug_input("Dragging session started at: (%f, %f)\n", screenPoint.x, screenPoint.y);
     start_point = screenPoint;
+    pane_drag_destination_window_id = 0;
+    clear_native_pane_drag();
+    hide_pane_detach_preview();
 }
 
 - (void)draggingSession:(NSDraggingSession *)session movedToPoint:(NSPoint)screenPoint {
     (void)session;
     debug_input("Dragging session moved to: (%f, %f)\n", screenPoint.x, screenPoint.y);
     current_point = screenPoint;
+    if (route_native_pane_drag(screenPoint, false)) hide_pane_detach_preview();
+    else update_pane_detach_preview(screenPoint);
 }
 
 NSString *
@@ -4799,6 +5014,14 @@ NSStringFromDragOperation(NSDragOperation operation) {
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
     (void)session;
     debug_input("Dragging session ended at: (%f, %f) with operation: %s\n", screenPoint.x, screenPoint.y, [NSStringFromDragOperation(operation) UTF8String]);
+    bool arrangement_drag = pane_arrangement_drag_type() != NO_ARRANGEMENT_DRAG;
+    NSEvent *currentEvent = [NSApp currentEvent];
+    bool cancelled = currentEvent && currentEvent.type == NSEventTypeKeyDown && currentEvent.keyCode == 53;
+    if (arrangement_drag && !cancelled && operation == NSDragOperationNone && route_native_pane_drag(screenPoint, true)) operation = NSDragOperationMove;
+    bool detach_drop = arrangement_drag && !cancelled && operation == NSDragOperationNone && update_pane_detach_preview(screenPoint);
+    hide_pane_detach_preview();
+    pane_drag_destination_window_id = 0;
+    clear_native_pane_drag();
     _glfwPlatformFreeDragSourceData();
     _GLFWwindow *window = _glfwWindowForId(_glfw.drag.window_id);
     if (window) {
@@ -4814,8 +5037,7 @@ NSStringFromDragOperation(NSDragOperation operation) {
         switch (operation) {
             case NSDragOperationDelete: ev.type = GLFW_DRAG_CANCELLED; break;
             case NSDragOperationNone: {
-                NSEvent *currentEvent = [NSApp currentEvent];
-                if (currentEvent && currentEvent.type == NSEventTypeKeyDown && currentEvent.keyCode == 53) {
+                if (cancelled || (arrangement_drag && !detach_drop)) {
                     ev.type = GLFW_DRAG_CANCELLED;
                 } else {
                     ev.type = GLFW_DRAG_DROPPED;
@@ -4824,7 +5046,11 @@ NSStringFromDragOperation(NSDragOperation operation) {
             } break;
             default: ev.type = GLFW_DRAG_DROPPED; break;
         }
+        // Boss creates a detached OS window synchronously in this callback.
+        // Consume the target only for that creation, never for a later launch.
+        pane_detach_placement_pending = detach_drop && ev.type == GLFW_DRAG_DROPPED;
         _glfwInputDragSourceRequest(window, &ev);
+        pane_detach_placement_pending = false;
         if (ev.type == GLFW_DRAG_DROPPED) {
             drag_finish_window_id = _glfw.drag.window_id;
             drag_finish_action = ev.action;
@@ -4836,7 +5062,7 @@ NSStringFromDragOperation(NSDragOperation operation) {
         } else {
             if (operation == NSDragOperationNone) _glfwFreeDragSourceData();
         }
-    }
+    } else _glfwFreeDragSourceData();
 }
 @end
 

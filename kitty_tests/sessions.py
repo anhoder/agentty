@@ -1584,6 +1584,9 @@ class TestSessions(BaseTest):
                 self.id, self.os_window_id, self.created_in_session_name = next(ids), tm.os_window_id, session
                 self.tab_manager_ref = lambda: tm
                 self.current_layout = create_layout(Tall)
+                self.sidebar_id = f'tab-{self.id}'
+                self._used_layouts = {'tall': self.current_layout}
+                self.restore_sidebar_id = lambda value: setattr(self, 'sidebar_id', value)
                 self.windows = WindowList(cast(Tab, self))
                 real = 'remove_window detach_window _add_window _take_ownership_of_window attach_window attach_window_at_edge attach_windows set_active_window'
                 for name in real.split():
@@ -1636,10 +1639,14 @@ class TestSessions(BaseTest):
         class FakeBoss:
             shutting_down = False
             suppress_focus_change_events = nullcontext
+            _pane_arrangement_transaction = nullcontext
+
+            def native_tabs_enabled(self) -> bool:
+                return False
 
             def __init__(self) -> None:
                 self.os_window_map: dict[int, FakeTabManager] = {}
-                real = '_move_window_to _move_tab_to _insert_window_in_direction _new_os_window_for_session _cleanup_tab_after_window_removal'
+                real = '_move_window_to _move_tab_to _insert_window_in_direction _new_os_window_for_session _cleanup_tab_after_window_removal _sole_window_of_tab'
                 for name in real.split():
                     setattr(self, name, getattr(Boss, name).__get__(self))
 

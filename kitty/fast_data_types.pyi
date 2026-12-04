@@ -1063,7 +1063,7 @@ def pt_to_px(pt: float, os_window_id: int = 0) -> int:
 def next_window_id() -> int:
     pass
 
-def mark_tab_bar_dirty(os_window_id: int, should_be_shown: bool) -> None:
+def mark_tab_bar_dirty(os_window_id: int, should_be_shown: bool, overlay: bool = False) -> None:
     pass
 
 def is_tab_bar_visible(os_window_id: int) -> bool: ...
@@ -1570,7 +1570,11 @@ def spawn(
 ) -> int:
     pass
 
-def set_window_drag_overlay(os_window_id: int, tab_id: int, window_id: int, quadrant: int) -> None: ...
+def set_window_drag_overlay(
+    os_window_id: int, tab_id: int, window_id: int, quadrant: int,
+    left: int = 0, top: int = 0, right: int = 0, bottom: int = 0,
+) -> None: ...
+def set_window_pane_controls_visible(os_window_id: int, tab_id: int, window_id: int, visible: bool) -> None: ...
 def set_window_padding(os_window_id: int, tab_id: int, window_id: int, left: int, top: int, right: int, bottom: int) -> None:
     pass
 
@@ -1836,6 +1840,7 @@ def start_drag_with_data(
     os_window_id: int, data_map: dict[str, bytes], thumbnails: Sequence[tuple[bytes, int, int]], operations: int = GLFW_DRAG_OPERATION_MOVE
 ) -> None: ...
 def change_drag_thumbnail(os_window_id: int, idx: int = -1) -> None: ...
+def cocoa_show_pane_actions(os_window_id: int, window_id: int) -> bool: ...
 def cocoa_show_pane_switcher(
     os_window_id: int, tab_id: int,
     rows: Sequence[tuple[int, str, tuple[float, float, float, float], tuple[int, int, int, int]]],

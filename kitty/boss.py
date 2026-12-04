@@ -160,6 +160,7 @@ from .notifications import NotificationManager
 from .options.types import Options, nullable_colors
 from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
 from .os_window_size import initial_window_size_func
+from .pane_arrangement import ArrangementHistory
 from .session import (
     Session,
     close_session_with_confirm,
@@ -1717,12 +1718,166 @@ class Boss:
         # tab closed, etc.) can leave stale pre-hover focus behind, discard it.
         for q in self.all_tab_managers:
             q.finish_tab_drag_hover(restore_focus=False)
+        Boss._finish_native_drag_focus(self, False)
+        self._finished_arrangement_drag = None
+        self._pane_arrangement_history().begin_drag(self)
         if tm := self.os_window_map.get(os_window_id):
             tm.start_tab_drag(pixels, width, height)
+        if not get_tab_being_dragged()[0]:
+            self._pane_arrangement_history().finish_drag(self, False)
 
     def start_window_drag(self, os_window_id: int, window_id: int, pixels: bytes, width: int, height: int) -> None:
+        for q in self.all_tab_managers:
+            q.finish_tab_drag_hover(restore_focus=False)
+        Boss._finish_native_drag_focus(self, False)
+        self._finished_arrangement_drag = None
+        self._pane_arrangement_history().begin_drag(self)
         if tm := self.os_window_map.get(os_window_id):
             tm.start_window_drag(pixels, width, height)
+        if not get_window_being_dragged()[0]:
+            self._pane_arrangement_history().finish_drag(self, False)
+
+    def start_sidebar_window_drag(self, window_id: int) -> None:
+        if (window := self.window_id_map.get(window_id)) is not None:
+            set_window_being_dragged(window_id, True, 0, 0)
+            self.request_thumbnail(window.os_window_id, self.start_window_drag, window_id=window_id)
+
+    def native_tab_drag_hover(self, os_window_id: int, source_kind: str, source_id: int, activate: bool) -> bool:
+        """Temporarily select a native tab while retaining the live drag source."""
+        if not self.native_tabs_enabled():
+            return False
+        manager = self.os_window_map.get(os_window_id)
+        target = manager.active_window if manager is not None else None
+        source = self.window_id_map.get(source_id) if source_kind == 'pane' else None
+        if source_kind == 'pane':
+            if get_window_being_dragged()[:2] != (source_id, True):
+                return False
+        elif source_kind == 'tab':
+            if get_tab_being_dragged()[:2] != (source_id, True):
+                return False
+            tab = self.tab_for_id(source_id)
+            source = self._sole_window_of_tab(tab) if tab is not None else None
+        else:
+            return False
+        if source is None or target is None or source.os_window_id == os_window_id:
+            return False
+        if not activate:
+            return True
+        if getattr(self, '_native_drag_focus', None) is None:
+            focus = self.active_window or source
+            managers = tuple((tm, tuple(tm.active_tab_history)) for tm in self.os_window_map.values())
+            panes = tuple((tab.windows, tuple(tab.windows.active_group_history)) for tm in self.os_window_map.values() for tab in tm)
+            self._native_drag_focus = focus.id, managers, panes
+        self.set_active_window(target, switch_os_window_if_needed=True)
+        return True
+
+    def _finish_native_drag_focus(self, restore: bool) -> None:
+        saved = getattr(self, '_native_drag_focus', None)
+        self._native_drag_focus = None
+        if saved is None or not restore:
+            return
+        focus_id, managers, panes = saved
+        if (window := self.window_id_map.get(focus_id)) is not None:
+            self.set_active_window(window, switch_os_window_if_needed=True)
+        for manager, history in managers:
+            if self.os_window_map.get(manager.os_window_id) is manager:
+                valid = {tab.id for tab in manager}
+                manager.active_tab_history.clear()
+                manager.active_tab_history.extend(tid for tid in history if tid in valid)
+        for windows, history in panes:
+            valid = {group.id for group in windows.iter_all_groups()}
+            windows.active_group_history.clear()
+            windows.active_group_history.extend(gid for gid in history if gid in valid)
+
+    def native_tab_pane_drop(self, os_window_id: int, source_kind: str, source_id: int, before: bool, commit: bool) -> int:
+        """Validate a native tab-bar insertion; commit moves live sessions, never launches a shell."""
+        if not self.native_tabs_enabled() or os_window_id not in self.os_window_map:
+            return 0
+        manager = self.os_window_map[os_window_id]
+        manager.on_window_drop_move()
+        manager.on_tab_drop_move()
+        if not source_id:
+            return 0
+        tab = self.tab_for_id(source_id) if source_kind == 'tab' else None
+        window = self.window_id_map.get(source_id) if source_kind == 'pane' else None
+        if source_kind == 'pane' and window is not None:
+            tab = window.tabref()
+        if tab is None or source_kind not in ('pane', 'tab'):
+            return 0
+        if tab.os_window_id == os_window_id and (source_kind == 'tab' or self._sole_window_of_tab(tab) is window):
+            return 0
+        if not commit:
+            return os_window_id
+        with self._pane_arrangement_transaction():
+            if window is not None:
+                self._move_window_to(window, target_tab_id='new', target_os_window_id=os_window_id)
+                destination = window.tabref()
+            else:
+                manager = self._new_os_window_for_session(tab.created_in_session_name, tab_group_parent_os_window_id=os_window_id)
+                destination = self._move_tab_to(tab, manager.os_window_id)
+        if destination is None:
+            return 0
+        self._finished_arrangement_drag = source_kind, source_id
+        set_window_being_dragged()
+        set_tab_being_dragged()
+        self._reset_drop_previews()
+        self._pane_arrangement_history().finish_drag(self, True)
+        return destination.os_window_id
+
+    def sidebar_pane_drop(
+        self, os_window_id: int, target_window_id: int, source_kind: str, source_id: int, position: str, commit: bool,
+    ) -> bool:
+        tm = self.os_window_map.get(os_window_id)
+        if tm is not None:
+            tm.on_window_drop_move()
+            tm.on_tab_drop_move()
+        if not target_window_id:
+            return False
+        target = self.window_id_map.get(target_window_id)
+        target_tab = target.tabref() if target is not None else None
+        if tm is None or target_tab is None or target_tab.os_window_id != os_window_id or position not in ('before', 'after', 'into'):
+            return False
+        source_tab = self.tab_for_id(source_id) if source_kind == 'tab' else None
+        window = self.window_id_map.get(source_id) if source_kind == 'pane' else self._sole_window_of_tab(source_tab) if source_tab else None
+        if source_kind not in ('pane', 'tab') or (window is None and source_tab is None):
+            return False
+        if source_tab is None and window is not None:
+            source_tab = window.tabref()
+        if source_tab is None or source_tab is target_tab and (position == 'into' or self._sole_window_of_tab(source_tab) is window or source_kind == 'tab'):
+            return False
+        if position == 'into' and window is None:
+            return False
+        if not commit:
+            return True
+        with self._pane_arrangement_transaction():
+            if position == 'into':
+                self._move_window_to(window, target_tab_id=target_tab.id)
+            else:
+                order = [t.id for t in tm.tabs]
+                index = order.index(target_tab.id) + (position == 'after')
+                before = order[index] if index < len(order) else 0
+                if source_kind == 'pane':
+                    assert window is not None
+                    tm._insert_window_as_tab(window, before)
+                else:
+                    active = tm.active_tab
+                    moved = source_tab if source_tab.os_window_id == os_window_id else self._move_tab_to(source_tab, os_window_id)
+                    if moved is None:
+                        return False
+                    order = [tid for tid in order if tid != moved.id]
+                    index = order.index(before) if before in order else len(order)
+                    order.insert(index, moved.id)
+                    if source_tab.os_window_id != os_window_id:
+                        active = moved
+                    tm.apply_tab_ordering(order)
+                    if active is not None:
+                        tm.set_active_tab(active)
+        self._finished_arrangement_drag = source_kind, source_id
+        set_window_being_dragged()
+        set_tab_being_dragged()
+        self._reset_drop_previews()
+        self._pane_arrangement_history().finish_drag(self, True)
+        return True
 
     def request_thumbnail(
         self,
@@ -2319,12 +2474,9 @@ class Boss:
                 return
             if self.agent_tracker.mark_unseen_done(window_id):
                 self.flush_agent_sidebar_updates()
-        elif command == 'new_window':
-            if (tab := window.tabref()) is not None:
-                set_agents_sidebar_focus(os_window_id, False)
-                new_window = tab.new_window(cwd_from=CwdRequest(window), launch_request=user_launch_request('window', CwdRequest(window)))
-                if (target_os_window_id := self.set_active_window(new_window, switch_os_window_if_needed=True)) is not None:
-                    set_agents_sidebar_focus(target_os_window_id, False)
+        elif command in ('new_tab', 'new_window', 'move', 'swap', 'undo', 'arrange'):
+            set_agents_sidebar_focus(os_window_id, False)
+            self.pane_arrangement_action(window_id, command)
         elif command == 'copy_cwd':
             cwd = CwdRequest(window).cwd_of_child or window.cwd_of_child
             if cwd:
@@ -2797,14 +2949,17 @@ class Boss:
         if tm is not None:
             tm.update_tab_bar_data()
 
-    def _reset_drop_previews(self, restore_tab_drag_focus_for: TabManager | None = None) -> None:
+    def _reset_drop_previews(self, restore_tab_drag_focus_for: TabManager | None = None, restore_focus: bool = False) -> None:
         "Clear drag UI state and restore pre-hover focus after a same-window tab reorder"
+        if (history := getattr(self, '_arrangement_history', None)) is not None and history.drag is not None and not history.drag_changed(self):
+            restore_focus = True
         self._update_drag_over(None)
         for q in self.all_tab_managers:
             q.on_window_drop_move()
             q.on_tab_drop_move()
-            q.finish_tab_drag_hover(restore_focus=q is restore_tab_drag_focus_for)
+            q.finish_tab_drag_hover(restore_focus=restore_focus or q is restore_tab_drag_focus_for)
             q.layout_tab_bar()  # ensure tab bar is fully updated
+        Boss._finish_native_drag_focus(self, restore_focus)
 
     def _update_drag_over(self, tm: TabManager | None) -> None:
         "Record which OS Window a drag is currently over, so that its tab bar stays visible"
@@ -2852,7 +3007,7 @@ class Boss:
                 merge_window_id = merge_window.id if merge_window is not None else 0
                 for q in self.all_tab_managers:
                     q.on_window_drop_move(merge_window_id, merge_window is not None and q is tm, x, y)
-                    is_dest = merge_window is None and q is tm and (in_tab_bar or os_window_id != tab.os_window_id) and not is_leave
+                    is_dest = merge_window is None and q is tm and in_tab_bar and not is_leave
                     q.on_tab_drop_move(tab_id, is_dest, x, y)
             window_id, drag_started = get_window_being_dragged()[:2]
             if window_id and drag_started:
@@ -2861,6 +3016,19 @@ class Boss:
                     q.on_window_drop_move(window_id, (not is_leave) and (q is tm), x, y)
 
     def on_drop(self, os_window_id: int, drop: dict[str, bytes] | int, from_self: bool, x: int, y: int) -> None:
+        try:
+            Boss._on_drop(self, os_window_id, drop, from_self, x, y)
+        finally:
+            if history := getattr(self, '_arrangement_history', None):
+                history.finish_drag(self, True)
+
+    def _on_drop(self, os_window_id: int, drop: dict[str, bytes] | int, from_self: bool, x: int, y: int) -> None:
+        completed = getattr(self, '_finished_arrangement_drag', None)
+        if isinstance(drop, dict) and completed is not None:
+            kind, ident = completed
+            key = f'application/net.kovidgoyal.kitty-{"window" if kind == "pane" else "tab"}-{os.getpid()}'
+            if drop.get(key) == str(ident).encode():
+                return
         window_mime_key = f'application/net.kovidgoyal.kitty-window-{os.getpid()}'
         tm = self.os_window_map.get(os_window_id)
         if self.awaiting_window_drop:
@@ -2875,12 +3043,17 @@ class Boss:
             with suppress(ValueError):
                 msg = os.strerror(drop)
             self.show_error(_('Drop failed'), f'[{code}] {msg}')
+            set_window_being_dragged()
+            set_tab_being_dragged()
+            self._reset_drop_previews(restore_focus=True)
             return
         if tm is None:
+            self._reset_drop_previews(restore_focus=True)
             return
         if widb := drop.get(window_mime_key):
             window_id = int(widb)
             tm.on_window_drop(x, y, window_id)
+            self._finished_arrangement_drag = 'pane', window_id
             set_window_being_dragged()
             self._reset_drop_previews()
             return
@@ -2890,12 +3063,13 @@ class Boss:
             restore_tab_drag_focus_for = None
             if (merge_window := self._tab_merge_target(tab, tm, x, y)) is not None:
                 tm.on_window_drop(x, y, merge_window.id)
-            elif in_tab_bar or tab.os_window_id != tm.os_window_id:
+            elif in_tab_bar:
                 if in_tab_bar and tab.os_window_id == tm.os_window_id:
                     restore_tab_drag_focus_for = tm
                 tm.on_tab_drop(x, y)
             else:
-                self._move_tab_to(tab)
+                restore_tab_drag_focus_for = tm
+            self._finished_arrangement_drag = 'tab', tab.id
             set_tab_being_dragged()
             self._reset_drop_previews(restore_tab_drag_focus_for)
             return
@@ -2946,69 +3120,60 @@ class Boss:
         needs_toplevel_on_wayland: bool,
         dropped_on_kitty: bool,
     ) -> None:
-        window_mime_key = f'application/net.kovidgoyal.kitty-window-{os.getpid()}'
-        if wid_bytes := (data or {}).get(window_mime_key):
-            window_id = int(wid_bytes.decode())
-            if get_window_being_dragged()[0] == window_id:
-                # Drop was not handled by on_drop (e.g. dropped outside kitty or on Wayland)
-                if dropped_on_kitty and not was_canceled:
-                    # The drop will be delivered to on_drop() after this. Hiding the title bars
-                    # shown for the drag now would change the window geometry it is classified
-                    # against, so leave that to on_window_drop().
-                    self.awaiting_window_drop = True
-                else:
-                    self._hide_force_shown_title_bars()
-                set_window_being_dragged()
-                self._update_drag_over(None)
-                for tm in self.all_tab_managers:
-                    tm.on_window_drop_move()
-                if was_dropped and not was_canceled:
-                    if window := self.window_id_map.get(window_id):
-                        src_tab = window.tabref()
-                        src_tm = self.os_window_map.get(src_tab.os_window_id) if src_tab else None
-                        total_windows = sum(len(t) for t in src_tm) if src_tm else 0
-                        if total_windows > 1:
-                            self._move_window_to(window, target_os_window_id='new')
+        window_key = f'application/net.kovidgoyal.kitty-window-{os.getpid()}'
+        tab_key = f'application/net.kovidgoyal.kitty-tab-{os.getpid()}'
+        window_id = int((data or {}).get(window_key, b'0'))
+        tab_id = int((data or {}).get(tab_key, b'0'))
+        is_window = bool(window_id and get_window_being_dragged()[0] == window_id)
+        is_tab = bool(tab_id and get_tab_being_dragged()[0] == tab_id)
+        if not (is_window or is_tab):
+            return  # The destination already committed this internal drop.
+        if dropped_on_kitty and not was_canceled:
+            # Native source completion can precede destination data delivery.
+            # Keep geometry, saved focus and transaction until on_drop.
+            self.awaiting_window_drop = is_window
             return
-        if (tab_id := int((data or {}).get(f'application/net.kovidgoyal.kitty-tab-{os.getpid()}', b'0').decode())) and get_tab_being_dragged()[0] == tab_id:
-            tab = self.tab_for_id(tab_id)
-            # The native callback reports was_dropped=False for internal drops.
-            # Wayland can finish the source before delivering the destination's
-            # data, so complete its pending UI target unless the drag was canceled.
-            if not was_canceled and tab is not None and needs_toplevel_on_wayland:
-                for tm in self.all_tab_managers:
-                    target = tm.window_being_dropped
-                    if (
-                        target is not None
-                        and (window := self._sole_window_of_tab(tab)) is not None
-                        and (dest_window := self.window_id_map.get(target.window_id)) is not None
-                    ):
-                        # target.direction is resolved when the preview is drawn, as the quadrant
-                        # alone does not determine it (quadrant 6 highlights the whole window).
-                        if target.direction is None:
-                            self._move_window_to(window, target_tab_id=dest_window.tab_id)
-                        else:
-                            self._insert_window_in_direction(window, dest_window, target.direction)
-                        set_tab_being_dragged()
-                        self._reset_drop_previews()
-                        return
-                    if tm.tab_being_dropped:
-                        restore_tab_drag_focus_for = tm if tab.os_window_id == tm.os_window_id else None
-                        tm.on_tab_drop(0, 0, bypass_move=True)
-                        self._reset_drop_previews(restore_tab_drag_focus_for)
-                        return
-            set_tab_being_dragged()
-            self._update_drag_over(None)
+        tab = self.tab_for_id(tab_id) if is_tab else None
+        if needs_toplevel_on_wayland and not was_canceled:
             for tm in self.all_tab_managers:
-                tm.on_window_drop_move()
-                tm.on_tab_drop_move()
-            if was_dropped and not was_canceled and tab is not None:  # detach tab into new OS Window
+                target = tm.window_being_dropped
+                window = self.window_id_map.get(window_id) if is_window else self._sole_window_of_tab(tab) if tab else None
+                if target is not None and window is not None and (dest := self.window_id_map.get(target.window_id)) is not None:
+                    if target.direction is None:
+                        if window.tabref() is dest.tabref():
+                            self._swap_windows(window, dest)
+                        else:
+                            self._move_window_to(window, target_tab_id=dest.tab_id)
+                    else:
+                        self._insert_window_in_direction(window, dest, target.direction)
+                    break
+                if is_tab and tm.tab_being_dropped:
+                    tm.on_tab_drop(0, 0, bypass_move=True)
+                    break
+            else:
+                tm = None
+            if tm is not None:
+                self._finished_arrangement_drag = ('pane', window_id) if is_window else ('tab', tab_id)
+                set_window_being_dragged()
+                set_tab_being_dragged()
+                self._reset_drop_previews(tm if tab and tab.os_window_id == tm.os_window_id else None)
+                if history := getattr(self, '_arrangement_history', None):
+                    history.finish_drag(self, True)
+                return
+        # An accepted external drop must never detach our live session.
+        detach = was_dropped and not was_canceled and not accepted_mime_type and action == 0
+        if detach:
+            if is_window and (window := self.window_id_map.get(window_id)) is not None:
+                self._move_window_to(window, target_os_window_id='new')
+            elif tab is not None:
                 self._move_tab_to(tab)
-            # Cocoa can finish an internal drag before on_drop receives its data.
-            # Keep the saved focus until that callback classifies the actual drop.
-            if was_canceled or was_dropped or needs_toplevel_on_wayland:
-                for tm in self.all_tab_managers:
-                    tm.finish_tab_drag_hover(restore_focus=False)
+        self.awaiting_window_drop = False
+        set_window_being_dragged()
+        set_tab_being_dragged()
+        self._hide_force_shown_title_bars()
+        self._reset_drop_previews(restore_focus=not detach)
+        if history := getattr(self, '_arrangement_history', None):
+            history.finish_drag(self, detach)
 
     @ac(
         'win',
@@ -4381,13 +4546,15 @@ class Boss:
     def move_tab_forward(self) -> None:
         tm = self.active_tab_manager
         if tm is not None:
-            tm.move_tab(1)
+            with self._pane_arrangement_transaction():
+                tm.move_tab(1)
 
     @ac('tab', 'Move the active tab backward. You can also use drag and drop to re-arrange tabs.')
     def move_tab_backward(self) -> None:
         tm = self.active_tab_manager_with_dispatch
         if tm is not None:
-            tm.move_tab(-1)
+            with self._pane_arrangement_transaction():
+                tm.move_tab(-1)
 
     @ac(
         'misc',
@@ -4609,9 +4776,137 @@ class Boss:
         pd = cast(dict[str, Any], payload if isinstance(payload, dict) else {})
         c.response_from_kitty(self, self.window_for_dispatch or self.active_window, PayloadGetter(c, pd))
 
-    def _new_os_window_for_session(self, session_name: str) -> TabManager:
+    def _pane_arrangement_history(self) -> ArrangementHistory:
+        if (history := getattr(self, '_arrangement_history', None)) is None:
+            self._arrangement_history = history = ArrangementHistory()
+        return history
+
+    def _pane_arrangement_transaction(self) -> Any:
+        return self._pane_arrangement_history().transaction(self)
+
+    @ac('win', 'Undo the last pane or Tab arrangement, unless its structure or layout has since changed')
+    def undo_pane_move(self) -> None:
+        self._pane_arrangement_history().undo(self)
+
+    def pane_arrangement_action(self, window_id: int, action: str) -> None:
+        window = self.window_id_map.get(window_id)
+        if window is None:
+            return
+        if action == 'undo':
+            self.undo_pane_move()
+        elif action == 'new_tab':
+            self._move_window_to(window, target_tab_id='new', target_os_window_id=window.os_window_id)
+        elif action == 'new_window':
+            self._move_window_to(window, target_os_window_id='new')
+        elif action == 'move':
+            self.move_pane(window_id)
+        elif action == 'swap':
+            self.swap_pane(window_id)
+        elif action in ('arrange', 'actions'):
+            self.arrange_panes(window_id)
+        elif action == 'show_handles':
+            self.set_active_window(window, switch_os_window_if_needed=True)
+            self.toggle_window_title_bars()
+        elif action == 'tab_actions':
+            self.choose_entry('Arrange Tab', [('tab_new_window', 'Move Tab to a new OS window'), ('tab_move', 'Move Tab to another Window…'),
+                                             ('undo', 'Undo last arrangement')],
+                              lambda chosen: self.pane_arrangement_action(window_id, chosen) if isinstance(chosen, str) else None)
+        elif action == 'tab_new_window':
+            self._move_tab_to(window.tabref())
+        elif action == 'tab_move' and (tab := window.tabref()) is not None:
+            def chosen_tab_window(target: int | str | None) -> None:
+                if self.window_id_map.get(window_id) is window and window.tabref() is tab:
+                    if target == 'new':
+                        self._move_tab_to(tab)
+                    elif isinstance(target, int) and target in self.os_window_map:
+                        self._move_tab_to(tab, target)
+            items = [(oid, f'Window {oid}: {get_os_window_title(oid, True)}') for oid in self.os_window_map if oid != tab.os_window_id]
+            self._choose_pane_entry('Move Tab to Window', [*items, ('new', 'New OS window')], chosen_tab_window)
+
+    @ac('win', 'Choose how to arrange a live pane without restarting its process')
+    def arrange_panes(self, window_id: int = 0) -> None:
+        window = self.window_id_map.get(window_id) if window_id else self.window_for_dispatch or self.active_window
+        if window is None:
+            return
+        items = [('move', 'Move to Window → Tab → position…'), ('swap', 'Swap with a pane…'),
+                 ('new_tab', 'Move to a new Tab'), ('new_window', 'Move to a new OS window'),
+                 ('show_handles', 'Show or hide temporary drag handles'), ('undo', 'Undo last arrangement')]
+        self.choose_entry('Arrange pane', items, lambda action: self.pane_arrangement_action(window.id, action) if isinstance(action, str) else None)
+
+    def _choose_pane_entry(self, title: str, entries: Iterable[Any], callback: Callable[..., None]) -> None:
+        items = list(entries)
+
+        def choose(answer: Any) -> None:
+            if answer == '__search_panes__':
+                def filtered(query: str) -> None:
+                    if query:
+                        terms = query.casefold().split()
+                        matches = [(key, text) for key, text in items if key is not None and all(term in text.casefold() for term in terms)]
+                        self.choose_entry(title, matches, callback, subtitle=f'Search: {query}')
+                self.get_line('Search Window, Tab or pane titles', filtered, window_title=title)
+            else:
+                callback(answer)
+
+        self.choose_entry(title, [('__search_panes__', 'Search by title…'), *items], choose)
+
+    @ac('win', 'Choose a Window, Tab and insertion position for the live pane')
+    def move_pane(self, window_id: int = 0) -> None:
+        window = self.window_id_map.get(window_id) if window_id else self.window_for_dispatch or self.active_window
+        if window is None:
+            return
+        items: list[tuple[int | str | None, str]] = [('new_window', 'New OS window'), ('new_tab', 'New Tab in this window')]
+        for oid, tm in self.os_window_map.items():
+            items.append((None, f'Window {oid}: {get_os_window_title(oid, True)}'))
+            for tab in tm:
+                items.append((tab.id, f'  Window {oid} → Tab: {tab.effective_title}'))
+
+        def chosen(target: int | str | None) -> None:
+            if self.window_id_map.get(window.id) is not window:
+                return
+            if isinstance(target, str):
+                self.pane_arrangement_action(window.id, target)
+            elif isinstance(target, int) and (tab := self.tab_for_id(target)) is not None:
+                from .layout.preview import pane_drop_rectangle
+                positions: list[tuple[tuple[int, str] | str, str]] = [('default', 'Default layout insertion')]
+                for group in tab.windows.groups:
+                    pane = group.windows[-1]
+                    if window not in group:
+                        for direction in ('left', 'right', 'top', 'bottom'):
+                            if pane_drop_rectangle(tab.windows, tab.current_layout, window, pane, direction) is not None:
+                                positions.append(((pane.id, direction), f'{pane.title} → {direction}'))
+
+                def place(position: tuple[int, str] | str | None) -> None:
+                    if self.window_id_map.get(window.id) is not window:
+                        return
+                    if position == 'default':
+                        if self.tab_for_id(target) is tab and window.tabref() is not tab:
+                            self._move_window_to(window, target_tab_id=tab.id)
+                    elif isinstance(position, tuple) and (pane := self.window_id_map.get(position[0])) is not None and pane.tabref() is tab:
+                        if pane_drop_rectangle(tab.windows, tab.current_layout, window, pane, position[1]) is not None:
+                            self._insert_window_in_direction(window, pane, cast(DropDirection, position[1]))
+
+                self._choose_pane_entry(f'Move pane → {tab.effective_title}', positions, place)
+
+        self._choose_pane_entry('Move pane: Window → Tab', items, chosen)
+
+    @ac('win', 'Explicitly choose a pane to swap positions with in the current Tab')
+    def swap_pane(self, window_id: int = 0) -> None:
+        window = self.window_id_map.get(window_id) if window_id else self.window_for_dispatch or self.active_window
+        if window is None or (tab := window.tabref()) is None:
+            return
+
+        def chosen(target: int | str | None) -> None:
+            if self.window_id_map.get(window.id) is window and isinstance(target, int) and (other := self.window_id_map.get(target)) is not None:
+                if window.tabref() is tab and other.tabref() is tab:
+                    self._swap_windows(window, other)
+
+        self._choose_pane_entry('Swap pane positions', ((g.windows[-1].id, g.windows[-1].title) for g in tab.windows.groups if window not in g), chosen)
+
+    def _new_os_window_for_session(self, session_name: str, tab_group_parent_os_window_id: int | None = None) -> TabManager:
         "An empty OS window for tabs and windows moved out of session_name"
-        tm = self.os_window_map[self.add_os_window()]
+        os_window_id = self.add_os_window() if tab_group_parent_os_window_id is None else self.add_os_window(
+            tab_group_parent_os_window_id=tab_group_parent_os_window_id)
+        tm = self.os_window_map[os_window_id]
         tm.created_in_session_name = session_name
         return tm
 
@@ -4629,6 +4924,25 @@ class Boss:
         src_tab = window.tabref()
         if src_tab is None:
             return
+        if target_tab_id == src_tab.id:
+            return
+        new_tab_requested = isinstance(target_tab_id, str) and target_tab_id.startswith('new')
+        native_new_tab = new_tab_requested and target_os_window_id != 'new' and self.native_tabs_enabled()
+        sole_window = (new_tab_requested or target_os_window_id == 'new') and self._sole_window_of_tab(src_tab) is window
+        if new_tab_requested and not native_new_tab and target_os_window_id != 'new' and sole_window:
+            tm = self.os_window_map.get(target_os_window_id or src_tab.os_window_id)
+            if tm is not None:
+                with self._pane_arrangement_transaction():
+                    tab = src_tab if tm.os_window_id == src_tab.os_window_id else self._move_tab_to(src_tab, tm.os_window_id)
+                    if tab is not None:
+                        location = new_tab_location or str(target_tab_id)[4:] or 'last'
+                        order = [t.id for t in tm.tabs if t is not tab]
+                        active_id = getattr(tm.active_tab, 'id', 0)
+                        index = order.index(active_id) + (location == 'after') if active_id in order and location in ('before', 'after') else len(order)
+                        order.insert(index, tab.id)
+                        tm.apply_tab_ordering(order)
+                        tab.make_active()
+                return
         # A tab or OS window created for the window belongs to its session
         session_name = window.effective_session_name
 
@@ -4640,11 +4954,14 @@ class Boss:
         if target_os_window_id != 'new' and not isinstance(target_tab_id, str) and not any(t.id == target_tab_id for t in self.all_tabs):
             return
 
-        with self.suppress_focus_change_events():
+        with self._pane_arrangement_transaction(), self.suppress_focus_change_events():
             # The windows of the OS window docks follow the active tab, which
             # can change below, so detach them first
             detached = src_tab.detach_window(window) if src_tab.windows.is_in_os_window_dock(window) else None
-            if target_os_window_id == 'new':
+            if native_new_tab:
+                parent_id = target_os_window_id if isinstance(target_os_window_id, int) else src_tab.os_window_id
+                target_tab = new_tab(self._new_os_window_for_session(session_name, tab_group_parent_os_window_id=parent_id), title=new_tab_title)
+            elif target_os_window_id == 'new':
                 target_tab = new_tab(self._new_os_window_for_session(session_name), title=new_tab_title)
             else:
                 target_os_window_id = target_os_window_id or current_os_window()
@@ -4669,7 +4986,13 @@ class Boss:
                     else:
                         return
 
-            target_tab.attach_windows(src_tab.detach_window(window) if detached is None else detached)
+            if sole_window and detached is None and (native_new_tab or target_os_window_id == 'new'):
+                target_tab.take_over_from(src_tab)
+                target_tab.created_in_session_name = session_name
+                if new_tab_title:
+                    target_tab.set_title(new_tab_title)
+            else:
+                target_tab.attach_windows(src_tab.detach_window(window) if detached is None else detached)
             self._cleanup_tab_after_window_removal(src_tab)
             target_tab.make_active()
 
@@ -4680,7 +5003,7 @@ class Boss:
         wg_b = tab.windows.group_for_window(window_b)
         if wg_b is None:
             return
-        with self.suppress_focus_change_events():
+        with self._pane_arrangement_transaction(), self.suppress_focus_change_events():
             tab.windows.set_active_window_group_for(window_a)
             tab.current_layout.move_window_to_group(tab.windows, wg_b.id)
             tab.relayout()
@@ -4692,9 +5015,10 @@ class Boss:
             return
         horizontal = direction in ('left', 'right')
         after = direction in ('right', 'bottom')
-        with self.suppress_focus_change_events():
+        with self._pane_arrangement_transaction(), self.suppress_focus_change_events():
             if src_tab is dest_tab:
                 src_tab.current_layout.insert_window_next_to(src_tab.windows, window, dest_window, horizontal, after)
+                src_tab.windows.set_active_window_group_for(window)
                 src_tab.relayout()
                 return
             dest_tab.attach_windows(src_tab.detach_window(window), next_to=dest_window, horizontal=horizontal, after=after)
@@ -4705,12 +5029,15 @@ class Boss:
         tab = tab or self.active_tab
         if tab is None:
             return None
-        tm = self._new_os_window_for_session(tab.created_in_session_name) if target_os_window_id is None else self.os_window_map[target_os_window_id]
-        target_tab = tm.new_tab(empty_tab=True)
-        target_tab.take_over_from(tab)
-        self._cleanup_tab_after_window_removal(tab)
-        target_tab.make_active()
-        return target_tab
+        if target_os_window_id == tab.os_window_id:
+            return tab
+        with self._pane_arrangement_transaction():
+            tm = self._new_os_window_for_session(tab.created_in_session_name) if target_os_window_id is None else self.os_window_map[target_os_window_id]
+            target_tab = tm.new_tab(empty_tab=True)
+            target_tab.take_over_from(tab)
+            self._cleanup_tab_after_window_removal(tab)
+            target_tab.make_active()
+            return target_tab
 
     def choose_entry[_T](
         self,
@@ -4858,9 +5185,9 @@ class Boss:
             if ans is not None:
                 if isinstance(ans, str):
                     if ans == 'new_os_window':
-                        self._move_window_to(target_os_window_id='new')
+                        self._move_window_to(target_window, target_os_window_id='new')
                     elif ans == 'new_tab':
-                        self._move_window_to(target_tab_id=ans)
+                        self._move_window_to(target_window, target_tab_id='new')
                 else:
                     self._move_window_to(target_window, target_tab_id=ans)
 

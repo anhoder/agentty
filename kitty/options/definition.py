@@ -2257,17 +2257,20 @@ opt(
 Control the position of the window title bar relative to the window content.
 Use :opt:`window_title_bar_min_windows` to control when title bars are shown.
 Use :opt:`window_title_template` to format the displayed window title.
+On macOS, compact native drag and actions buttons replace the title bar;
+they overlay the pane without displaying another title or reserving a row.
 """,
 )
 
 opt(
     'window_title_bar_min_windows',
-    '0',
+    '1',
     option_type='positive_int',
     long_text="""
 The minimum number of visible windows in a tab before window title bars
-are shown. A value of :code:`0` means never show. :code:`1` means always
-show. :code:`2` or more means show only when at least that many windows
+are shown. On macOS this controls compact native pane buttons instead.
+A value of :code:`0` means never show. :code:`1` means always show (the
+default). :code:`2` or more means show only when at least that many windows
 are visible. Similar to :opt:`tab_bar_min_tabs` for the tab bar.
 """,
 )

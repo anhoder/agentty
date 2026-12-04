@@ -57,19 +57,21 @@ class TestTabBar(BaseTest):
                 self.ae(self.screen_lines(tb), original)
             return original, lines
 
-        line = '━' * 12
         for attr in ('tab_drop_insert_before', 'window_drop_insert_before'):
-            # The marker uses the blank line between tabs, or after the last tab
+            # Inserting between/after tabs labels the empty destination row.
             original, lines = marked(2, attr, 2)
             self.ae(original[:4], ['t0', '', 't1', ''])
-            self.ae(lines[:4], ['t0', line, 't1', ''])
-            self.ae(marked(2, attr, 0)[1][:4], ['t0', '', 't1', line])
-            # Without a blank line before the first tab only its first cell is used
-            self.ae(marked(2, attr, 1)[1][:3], ['▶0', '', 't1'])
-            # Crowded tab bars have no blank lines between tabs
+            self.ae((lines[0], lines[2]), ('t0', 't1'))
+            self.assertIn('[New tab]', lines[1])
+            self.assertIn('[New tab]', marked(2, attr, 0)[1][3])
+            # Even without a gap a destination badge preserves the leading title.
+            lines = marked(2, attr, 1)[1]
+            self.assertTrue(lines[0].startswith('t0'))
+            self.assertIn('[New tab]', lines[0])
             original, lines = marked(8, attr, 3)
             self.ae(original[:4], ['t0', 't1', 't2', 't3'])
-            self.ae(lines[:4], ['t0', 't1', '▶2', 't3'])
+            self.assertTrue(lines[2].startswith('t2'))
+            self.assertIn('[New tab]', lines[2])
 
     def test_window_drop_tab_edges_and_gaps(self):
         tb = self.vertical_tab_bar()
@@ -82,16 +84,17 @@ class TestTabBar(BaseTest):
                     TabExtent(tid, CellRange(start, end), CellRange(start, end)) for tid, start, end in ((1, 2, 11), (2, 14, 23), (-1, 26, 28))
                 )
                 cell_size = tb.cell_height if vertical else tb.cell_width
+                edge = 2 if vertical else 2.4
                 for coordinate, target in (
                     (0, WindowDropTarget(before_tab_id=1)),
-                    (2.99, WindowDropTarget(before_tab_id=1)),
-                    (3, WindowDropTarget(tab_id=1)),
-                    (10.99, WindowDropTarget(tab_id=1)),
-                    (11, WindowDropTarget(before_tab_id=2)),
+                    (2 + edge - 0.01, WindowDropTarget(before_tab_id=1)),
+                    (2 + edge, WindowDropTarget(tab_id=1)),
+                    (12 - edge - 0.01, WindowDropTarget(tab_id=1)),
+                    (12 - edge, WindowDropTarget(before_tab_id=2)),
                     (13, WindowDropTarget(before_tab_id=2)),
-                    (14.99, WindowDropTarget(before_tab_id=2)),
-                    (15, WindowDropTarget(tab_id=2)),
-                    (23, WindowDropTarget(before_tab_id=0)),
+                    (14 + edge - 0.01, WindowDropTarget(before_tab_id=2)),
+                    (14 + edge, WindowDropTarget(tab_id=2)),
+                    (24 - edge, WindowDropTarget(before_tab_id=0)),
                     (27, WindowDropTarget(before_tab_id=0)),
                     (40, WindowDropTarget(before_tab_id=0)),
                 ):
@@ -108,20 +111,135 @@ class TestTabBar(BaseTest):
         # first cell of its neighbor. The synthetic '+' is entirely off screen.
         tb.tab_extents = tuple(TabExtent(tid, CellRange(start, end)) for tid, start, end in ((1, 0, 50), (2, 50, 100), (-1, 100, 150)))
         for x, target in (
-            (49, WindowDropTarget(before_tab_id=1)),
-            (50, WindowDropTarget(tab_id=1)),
-            (449, WindowDropTarget(tab_id=1)),
-            (450, WindowDropTarget(before_tab_id=2)),
-            (549, WindowDropTarget(before_tab_id=2)),
-            (550, WindowDropTarget(tab_id=2)),
-            (949, WindowDropTarget(tab_id=2)),
-            (950, WindowDropTarget(before_tab_id=0)),
+            (99, WindowDropTarget(before_tab_id=1)),
+            (100, WindowDropTarget(tab_id=1)),
+            (399, WindowDropTarget(tab_id=1)),
+            (400, WindowDropTarget(before_tab_id=2)),
+            (599, WindowDropTarget(before_tab_id=2)),
+            (600, WindowDropTarget(tab_id=2)),
+            (899, WindowDropTarget(tab_id=2)),
+            (900, WindowDropTarget(before_tab_id=0)),
             (999, WindowDropTarget(before_tab_id=0)),
         ):
             self.ae(tb.window_drop_target_at(x, 5), target, x)
         tb.window_drop_insert_before = 0
         tb.draw_drop_insert_marker()
-        self.ae(str(tb.screen.line(0))[-1], '┃')
+        self.assertIn('[New tab]', str(tb.screen.line(0)))
+
+    def test_window_drop_slots_keep_clicks_and_layout_stable(self):
+        for vertical in (False, True):
+            tb = self.vertical_tab_bar()
+            tb.is_vertical = vertical
+            tb.cell_width, tb.cell_height = 10, 20
+            tb.screen.resize(50, 100)
+            tb.window_geometry = tb.window_geometry._replace(left=0, top=0, right=1000, bottom=1000)
+            tb.tab_extents = (
+                TabExtent(1, CellRange(2, 11), CellRange(2, 11)),
+                TabExtent(2, CellRange(14, 23), CellRange(14, 23)),
+            )
+            extents, geometry = tb.tab_extents, tb.window_geometry
+            axis_cell = tb.cell_height if vertical else tb.cell_width
+            _, spans = tb._drop_spans(0, 0)
+            for before, start, stop in tb._window_drop_slots(spans):
+                midpoint = int((start + stop) / 2)
+                x, y = (tb.window_geometry.left + 5, tb.window_geometry.top + midpoint) if vertical else (midpoint, 5)
+                self.ae(tb.window_drop_target_at(x, y), WindowDropTarget(before_tab_id=before))
+            # A normal click still activates the tab even on the insertion edge.
+            x, y = 2 * tb.cell_width + 1, 2 * tb.cell_height + 1
+            self.ae(tb.tab_id_at(x, y), 1)
+            for before in (1, 2, 0):
+                tb.window_drop_insert_before = before
+                tb.draw_drop_insert_marker()
+                self.ae((tb.tab_extents, tb.window_geometry), (extents, geometry))
+
+    def overflow_tab_bar(self, vertical: bool) -> TabBar:
+        from kitty.fast_data_types import TOP_EDGE
+
+        self.set_options({
+            'tab_bar_edge': LEFT_EDGE if vertical else TOP_EDGE,
+            'tab_bar_style': 'separator',
+            'tab_title_template': '{index}:{title}',
+        })
+        central = region(120, 0, 400, 80)
+        tab_bar = region(0, 0, 120 if vertical else 80, 80 if vertical else 20)
+        with (
+            patch('kitty.tab_bar.cell_size_for_window', return_value=(10, 20)),
+            patch('kitty.tab_bar.viewport_for_window', return_value=(central, tab_bar, 400, 80, 10, 20)),
+            patch('kitty.tab_bar.set_tab_bar_render_data'),
+            patch('kitty.tab_bar.update_tab_bar_edge_colors', return_value=None),
+        ):
+            tb = TabBar(1)
+            tb.layout()
+            tb.update(tuple(TabBarData(title=f't{i}', tab_id=i + 1) for i in range(20)))
+        return tb
+
+    def test_drag_edge_scroll_reaches_all_overflow_tabs_and_restores(self):
+        for vertical in (False, True):
+            with (
+                patch('kitty.tab_bar.add_timer', return_value=42) as add,
+                patch('kitty.tab_bar.remove_timer') as remove,
+                patch('kitty.tab_bar.mark_os_window_dirty'),
+                patch('kitty.tab_bar.update_tab_bar_edge_colors', return_value=None),
+                patch('kitty.tab_bar.get_boss', return_value=Mock()),
+            ):
+                tb = self.overflow_tab_bar(vertical)
+                data, geometry = tb.last_laid_out_tabs, tb.window_geometry
+                original = self.screen_lines(tb)
+                g = tb.window_geometry
+                trailing = (g.left + 5, g.bottom - 1) if vertical else (g.right - 1, g.top + 5)
+                leading = (g.left + 5, g.top + 1) if vertical else (g.left + 1, g.top + 5)
+                seen = {te.tab_id for te in tb.tab_extents}
+                clock = 1.0
+                self.assertFalse(tb.on_drag_motion(*trailing, now=clock))
+                add.assert_called_once()
+                self.assertFalse(tb.on_drag_motion(*trailing, now=clock + 0.2))
+                for _ in range(20):
+                    clock += 0.4
+                    tb.on_drag_motion(*trailing, now=clock)
+                    seen.update(te.tab_id for te in tb.tab_extents)
+                    self.ae(tb.last_laid_out_tabs, data)
+                    self.ae(tb.window_geometry, geometry)
+                self.ae(seen, set(range(1, 21)))
+                self.assertGreater(tb.drag_scroll_offset, 0)
+                self.assertFalse(tb.on_drag_motion(*leading, now=clock))
+                self.assertTrue(tb.on_drag_motion(*leading, now=clock + 0.4))
+                self.assertTrue(tb.finish_drag_scroll())
+                self.ae(tb.drag_scroll_offset, 0)
+                self.ae(self.screen_lines(tb), original)
+                self.assertIsNone(tb._drag_scroll_timer)
+                remove.assert_called_with(42)
+
+    def test_drag_scroll_timer_reclassifies_stationary_target_and_cancels(self):
+        with (
+            patch('kitty.tab_bar.add_timer', return_value=42),
+            patch('kitty.tab_bar.remove_timer') as remove,
+            patch('kitty.tab_bar.mark_os_window_dirty'),
+            patch('kitty.tab_bar.update_tab_bar_edge_colors', return_value=None),
+            patch('kitty.tab_bar.monotonic', return_value=1.4),
+            patch('kitty.tab_bar.get_boss', return_value=Mock()) as boss,
+        ):
+            tb = self.overflow_tab_bar(True)
+            x, y = tb.window_geometry.left + 5, tb.window_geometry.bottom - 1
+            tb.on_drag_motion(x, y, now=1)
+            tb._drag_scroll_tick(42)
+            self.ae(tb.drag_scroll_offset, 1)
+            boss.return_value.on_drop_move.assert_called_once_with(1, x, y, True, False)
+            # The visible end precedes the hidden successor, not the full list's
+            # end, so unseen tabs retain their source order on insertion.
+            last_visible = max(te.tab_id for te in tb.tab_extents)
+            self.ae(tb.tab_insertion_target_at(x, y), last_visible + 1)
+            self.ae(tb.window_drop_target_at(x, y), WindowDropTarget(before_tab_id=last_visible + 1))
+            tb.on_drag_motion(-100, -100, now=2)
+            remove.assert_called_once_with(42)
+            tb._drag_scroll_tick(42)
+            self.ae(boss.return_value.on_drop_move.call_count, 1)
+
+    def test_drag_scroll_does_not_arm_without_overflow(self):
+        tb = self.vertical_tab_bar()
+        with patch('kitty.tab_bar.add_timer') as add:
+            self.assertFalse(tb.on_drag_motion(5, 159, now=1))
+            self.assertFalse(tb.finish_drag_scroll())
+        add.assert_not_called()
 
     def test_vertical_tab_bar_hit_testing(self) -> None:
         self.set_options(

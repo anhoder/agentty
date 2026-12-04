@@ -182,23 +182,49 @@ You can also customize what happens when clicking on :term:`hyperlinks` in
 kitty, having it open files in your editor, download remote files, open things
 in your browser, etc. For details, see :doc:`here <open_actions>`.
 
-Additionally, various bits of the kitty UI itself work with the mouse. You can
-drag and drop tabs in the tab bar to re-order them or move them from one OS
-Window to another, or even pop them out into a new OS Window. A tab containing a
-single window can also be dropped into the content area of another tab to insert
-its window at the highlighted edge.
+Panes can be moved without restarting their shells or running programs. On
+macOS, compact native drag and actions buttons sit in the pane's upper-right
+corner, without another title or a reserved terminal row. Other platforms use
+the pane title bar. Drag the handle into another pane to choose a split position.
+The source pane is dimmed gray during dragging and restored on drop or cancel.
+The outlined placeholder stays inside that pane's current bounds, even when
+moving the source will subsequently reflow the layout. Hovering does not resize
+running terminals. Every point inside a splittable target pane previews its
+nearest supported split edge, including the center. Drops insert rather than
+implicitly swapping panes; use the actions menu to swap.
 
-Dragging a tab in the tab bar shows an insertion marker at the position it
-will be dropped at, keeping the other tabs in place during the drag. When
-dragging a tab containing a single window, hover over another tab for 0.6
-seconds to switch to it, then keep dragging into its content area to choose a
-split position for the window before releasing the mouse.
+Drop a pane on a tab's title to move it into that tab, or on a labeled insertion
+slot between tabs (or the ``+`` button) to give it a tab of its own. Hover over a
+tab for 0.6 seconds to open it, then continue into its content to choose a split
+position. Holding the pointer at an overflowing tab bar's edge scrolls to the
+remaining tabs. Hidden tab navigation is temporarily overlaid during dragging.
+With :opt:`macos_native_tabs` enabled, drag previews use the macOS native tab
+bar, never kitty's internal tab bar. The full-width preview shows existing tab
+titles and an incoming-tab placeholder at insertion positions. Hover over the
+middle of another native tab for 0.6 seconds to select it, then keep holding
+the mouse and drag into a pane to choose a split position. Tab edges and the
+window titlebar retain new-tab insertion. Leaving the bar clears its preview;
+canceling the drag restores the original tab and focus.
 
-When dragging a window, hovering over the middle of a tab also switches to it,
-and dropping the window there moves it into that tab. The outer 10% at either
-end of a tab, the gaps between tabs and the ends of the tab bar show an
-insertion marker instead. Dropping a window there puts it into a new tab at
-that position.
+The same targets work in another OS Window of the same kitty process. On macOS,
+releasing a pane outside its window, away from another kitty drop target, creates
+an independent OS Window at the outlined position, including in native-tab mode.
+Press :kbd:`Esc` to cancel and restore the previous tab and focus.
+The new-window outline is hidden while the pointer is inside an existing kitty
+window, so merging never shows a new-window release prompt.
+
+Dragging a tab moves its whole layout: reorder it in the tab bar, transfer it
+to another OS Window's tab bar, or detach it on the desktop. Only a single-pane
+tab can be merged into another tab's content area; multi-pane tabs must be
+dropped on the tab bar to keep their layouts intact.
+
+The pane actions menu and :ac:`arrange_panes` provide non-drag equivalents,
+including a searchable Window/Tab/pane destination picker. :ac:`undo_pane_move`
+restores the previous arrangement without rolling back terminal input. Later
+structural changes invalidate undo rather than overwriting a newer layout.
+Arrangement changes and undo are silent; they do not send system notifications.
+On macOS these actions are also available in the Window menu, and sidebar pane
+rows can be dragged or right-clicked without treating project groups as tabs.
 
 You can drag window borders to resize windows. You can double click on empty regions
 of the tab bar to create new tabs or double click on an existing tab to rename

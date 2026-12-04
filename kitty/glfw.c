@@ -196,6 +196,19 @@ py_cocoa_show_pane_switcher(PyObject *self UNUSED, PyObject *args) {
 #endif
     Py_RETURN_FALSE;
 }
+
+static PyObject *
+py_cocoa_show_pane_actions(PyObject *self UNUSED, PyObject *args) {
+    unsigned long long os_window_id, window_id;
+    if (!PyArg_ParseTuple(args, "KK", &os_window_id, &window_id)) return NULL;
+#ifdef __APPLE__
+    bool shown = cocoa_show_pane_actions(os_window_id, window_id);
+    if (PyErr_Occurred()) return NULL;
+    return PyBool_FromLong(shown);
+#else
+    Py_RETURN_FALSE;
+#endif
+}
 void
 update_menu_bar_title(PyObject *title UNUSED) {
 #ifdef __APPLE__
@@ -4582,6 +4595,7 @@ static PyMethodDef module_methods[] = {
     METHODB(set_agents_sidebar_focus, METH_VARARGS),
     METHODB(sync_agents_sidebar_editor_selection, METH_VARARGS),
     {"cocoa_show_pane_switcher", (PyCFunction)py_cocoa_show_pane_switcher, METH_VARARGS, ""},
+    {"cocoa_show_pane_actions", (PyCFunction)py_cocoa_show_pane_actions, METH_VARARGS, "Show pane arrangement actions."},
     {"cocoa_update_command_blocks", (PyCFunction)py_cocoa_update_command_blocks, METH_VARARGS, "Refresh inline live terminal command controls."},
     METHODB(set_native_tab_title, METH_VARARGS),
     METHODB(get_content_scale_for_window, METH_NOARGS),

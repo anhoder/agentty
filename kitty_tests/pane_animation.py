@@ -560,6 +560,7 @@ typedef struct {
     unsigned active_tab, num_tabs;
     bool has_too_few_tabs;
     WindowRenderData tab_bar_render_data;
+    bool tab_bar_overlay;
 } OSWindow;
 static struct {color_type background; unsigned progress_bar;} options = {.background=0x193451};
 #define TD os_window->tab_bar_render_data

@@ -23,6 +23,7 @@ from .constants import agent_icons_dir, appname, is_macos, is_wayland
 from .fast_data_types import (
     GLFW_MOUSE_BUTTON_LEFT,
     GLFW_MOUSE_BUTTON_MIDDLE,
+    GLFW_MOUSE_BUTTON_RIGHT,
     GLFW_PRESS,
     GLFW_RELEASE,
     WINDOW_FULLSCREEN,
@@ -69,7 +70,7 @@ from .fast_data_types import (
 from .launch_wrapper import LaunchRequest, user_launch_request
 from .layout.base import DragOverlayMode, Layout
 from .layout.interface import all_layouts, create_layout_object_for, evict_cached_layouts
-from .layout.preview import pane_switcher_rows
+from .layout.preview import pane_drop_rectangle, pane_switcher_rows
 from .layout.splits import Splits
 from .progress import ProgressState
 from .tab_bar import TabBar, TabBarData, WindowDropTarget, tab_title_for_os_window
@@ -95,7 +96,7 @@ def update_tab_bar_visibility(func: Callable[Concatenate['TabManager', P], T]) -
         try:
             return func(self, *args, **kwargs)
         finally:
-            if visible_before != self.tab_bar_should_be_visible:
+            if visible_before != self.tab_bar_should_be_visible and not self.window_drag_over_me and not self.drag_tab_bar_overlay:
                 if not self.tab_bar_hidden:
                     self.layout_tab_bar()
                     self.resize(only_tabs=True)
@@ -373,6 +374,12 @@ class Tab:  # {{{
                 if tab is not self:
                     tab.relayout()
 
+    def restore_sidebar_id(self, sidebar_id: str) -> None:
+        if _tabs_by_sidebar_id.get(self.sidebar_id) is self:
+            del _tabs_by_sidebar_id[self.sidebar_id]
+        self.sidebar_id = sidebar_id
+        _tabs_by_sidebar_id[sidebar_id] = self
+
     def take_over_from(self, other_tab: 'Tab') -> None:
         # The OS window docks stay in their OS windows, so take them out of both
         # tabs before the windows of other_tab are moved, see TabManager.sync_os_window_docks()
@@ -382,16 +389,17 @@ class Tab:  # {{{
         if tm is not None:
             tm.park_os_window_docks(self)
         self.name, self.cwd, self.created_in_session_name = other_tab.name, other_tab.cwd, other_tab.created_in_session_name
+        self.restore_sidebar_id(other_tab.sidebar_id)
         self.enabled_layouts = list(other_tab.enabled_layouts)
         self._last_used_layout = other_tab._last_used_layout
-        if clname := other_tab._current_layout_name:
-            cl = other_tab.current_layout
-            other_tab._set_current_layout(clname)
-            cl.set_owner(self.os_window_id, self.id)
-            self.current_layout: Layout = cl
-            self._current_layout_name = clname
-            set_tab_layout_name(self.os_window_id, self.id, cl.name)
-            self.mark_tab_bar_dirty()
+        self._used_layouts = other_tab._used_layouts
+        other_tab._used_layouts = {}
+        for layout in self._used_layouts.values():
+            layout.set_owner(self.os_window_id, self.id)
+        self.current_layout = other_tab.current_layout
+        self._current_layout_name = other_tab._current_layout_name
+        set_tab_layout_name(self.os_window_id, self.id, self.current_layout.name)
+        self.mark_tab_bar_dirty()
         for window in other_tab.windows:
             detach_window(other_tab.os_window_id, other_tab.id, window.id)
         # Each WindowList must keep referring to the OS window docks of the OS window its tab is in
@@ -1524,22 +1532,24 @@ class Tab:  # {{{
         """,
     )
     def move_window(self, delta: EdgeLiteral | int = 1) -> None:
-        if isinstance(delta, int):
-            if self.current_layout.move_window(self.windows, delta):
-                self.relayout()
-        elif isinstance(delta, str):
-            neighbor = self.neighboring_group_id(delta)
-            if neighbor:
-                if self.current_layout.move_window_to_group(self.windows, neighbor):
+        with get_boss()._pane_arrangement_transaction():
+            if isinstance(delta, int):
+                if self.current_layout.move_window(self.windows, delta):
                     self.relayout()
+            elif isinstance(delta, str):
+                neighbor = self.neighboring_group_id(delta)
+                if neighbor:
+                    if self.current_layout.move_window_to_group(self.windows, neighbor):
+                        self.relayout()
 
     def swap_active_window_with(self, window_id: int) -> None:
-        group = self.windows.group_for_window(window_id)
-        if group is not None:
-            w = self.active_window
-            if w is not None and w.id != window_id:
-                if self.current_layout.move_window_to_group(self.windows, group.id):
-                    self.relayout()
+        with get_boss()._pane_arrangement_transaction():
+            group = self.windows.group_for_window(window_id)
+            if group is not None:
+                w = self.active_window
+                if w is not None and w.id != window_id:
+                    if self.current_layout.move_window_to_group(self.windows, group.id):
+                        self.relayout()
 
     @property
     def all_window_ids_except_active_window(self) -> set[int]:
@@ -1695,7 +1705,7 @@ class Tab:  # {{{
     def swap_windows(self, window_a: Window, window_b: Window) -> None:
         if (wg_b := self.windows.group_for_window(window_b)) is None:
             return
-        with get_boss().suppress_focus_change_events():
+        with get_boss()._pane_arrangement_transaction(), get_boss().suppress_focus_change_events():
             self.windows.set_active_window_group_for(window_a)
             self.current_layout.move_window_to_group(self.windows, wg_b.id)
             self.relayout()
@@ -1724,11 +1734,10 @@ quadrant_for_direction: dict[DropDirection, int] = {'left': 1, 'right': 2, 'top'
 
 
 class WindowBeingDropped(NamedTuple):
-    window_id: int  # the window whose title bar is currently highlighted as a drop target
-    quadrant: int = 0  # 0=none, 1=left, 2=right, 3=top, 4=bottom, 5=full+titlebar, 6=full
-    # The edge of window_id the dragged window will be inserted at, None for quadrant 5 (swap).
-    # Needed because quadrant 6 highlights the whole window but still inserts directionally.
+    window_id: int
+    quadrant: int = 0  # 0=none, 1=left, 2=right, 3=top, 4=bottom
     direction: DropDirection | None = None
+    rectangle: tuple[int, int, int, int] | None = None
 
 
 class TabManager:  # {{{
@@ -1746,6 +1755,7 @@ class TabManager:  # {{{
     drag_hover_delay: float = 0.6
     tab_drag_focus_before_hover: int = 0
     tab_drag_history_before_hover: tuple[int, ...] = ()
+    drag_tab_bar_overlay: bool = False
 
     def __init__(self, os_window_id: int, args: CLIOptions, wm_class: str, wm_name: str, startup_session: SessionType | None = None):
         self.os_window_id = os_window_id
@@ -1860,7 +1870,13 @@ class TabManager:  # {{{
             self.tab_bar.screen.refresh_sprite_positions()
 
     @property
+    def uses_native_tabs(self) -> bool:
+        return is_macos and get_options().macos_native_tabs
+
+    @property
     def tab_bar_should_be_visible(self) -> bool:
+        if self.uses_native_tabs:
+            return False
         if self.tab_being_dropped is not None or self.window_drag_over_me:
             return True  # keep tab bar visible in the dest
         count = get_options().tab_bar_min_tabs
@@ -1958,8 +1974,9 @@ class TabManager:  # {{{
         return None
 
     def mark_tab_bar_dirty(self) -> None:
-        should_be_shown = not self.tab_bar_hidden and self.tab_bar_should_be_visible
-        mark_tab_bar_dirty(self.os_window_id, should_be_shown)
+        dragging = self.window_drag_over_me or self.tab_being_dropped is not None
+        should_be_shown = self.tab_bar_should_be_visible and (not self.tab_bar_hidden or dragging)
+        mark_tab_bar_dirty(self.os_window_id, should_be_shown, self.drag_tab_bar_overlay)
         self.update_native_tab_title()
         w = self.active_window or self.any_window
         if w is not None:
@@ -2369,12 +2386,13 @@ class TabManager:  # {{{
         return tabs
 
     def apply_tab_ordering(self, tab_ids: Sequence[int]) -> None:
-        id_map = {t.id: t for t in self.tabs}
-        ordered_ids = frozenset(tab_ids)
-        positions = (i for i, t in enumerate(self.tabs) if t.id in ordered_ids)
-        for pos, tab_id in zip(positions, tab_ids):
-            self.tabs[pos] = id_map[tab_id]
-        reorder_tabs(self.os_window_id, *(t.id for t in self.tabs))
+        with get_boss()._pane_arrangement_transaction():
+            id_map = {t.id: t for t in self.tabs}
+            ordered_ids = frozenset(tab_ids)
+            positions = (i for i, t in enumerate(self.tabs) if t.id in ordered_ids)
+            for pos, tab_id in zip(positions, tab_ids):
+                self.tabs[pos] = id_map[tab_id]
+            reorder_tabs(self.os_window_id, *(t.id for t in self.tabs))
 
     @update_tab_bar_visibility
     def on_tab_drop_move(self, tab_id: int = 0, is_dest: bool = False, x: int = 0, y: int = 0) -> None:
@@ -2388,6 +2406,7 @@ class TabManager:  # {{{
         if (tab := get_boss().tab_for_id(tab_id)) is None:
             self.on_tab_drop_move()
             return
+        self.tab_bar.on_drag_motion(x, y)
         # Dropping a tab on the tab bar always re-orders. Hovering a single window
         # tab over another tab switches to it, so that the window can then be
         # dropped into that tab's content area.
@@ -2463,10 +2482,12 @@ class TabManager:  # {{{
                 except OSError as e:
                     log_error(f'Failed to start tab drag: {e}')
                     set_tab_being_dragged()
+                    get_boss()._pane_arrangement_history().finish_drag(get_boss(), False)
                     self.mark_tab_bar_dirty()
                 break
         else:
             set_tab_being_dragged()
+            get_boss()._pane_arrangement_history().finish_drag(get_boss(), False)
 
     def handle_tab_bar_mouse(self, x: float, y: float, button: int, modifiers: int, action: int) -> None:
         tab_bar = self.tab_bar
@@ -2513,6 +2534,10 @@ class TabManager:  # {{{
                 self.new_tab()
                 self.recent_tab_bar_mouse_events.clear()
             return
+        if button == GLFW_MOUSE_BUTTON_RIGHT and action == GLFW_RELEASE:
+            if tab.active_window is not None:
+                get_boss().pane_arrangement_action(tab.active_window.id, 'tab_actions')
+            return
         if button == GLFW_MOUSE_BUTTON_LEFT:
             if action == GLFW_PRESS:
                 set_tab_being_dragged(tab.id, False, x, y)
@@ -2537,6 +2562,22 @@ class TabManager:  # {{{
 
     def handle_window_title_bar_mouse(self, window_id: int, x: float, y: float, button: int, modifiers: int, action: int) -> None:
         boss = get_boss()
+        w = boss.window_id_map.get(window_id)
+        if w is None:
+            return
+        control = w.title_bar_control_at(x, y)
+        if (button == GLFW_MOUSE_BUTTON_RIGHT and action == GLFW_RELEASE) or (
+            button == GLFW_MOUSE_BUTTON_LEFT and control == 'menu'
+        ):
+            set_window_being_dragged()
+            if action == GLFW_RELEASE:
+                if is_macos:
+                    from .fast_data_types import cocoa_show_pane_actions
+
+                    cocoa_show_pane_actions(self.os_window_id, window_id)
+                else:
+                    boss.pane_arrangement_action(window_id, 'actions')
+            return
         if button == -1:  # motion event
             dragged_window_id, drag_started, start_x, start_y = get_window_being_dragged()
             if dragged_window_id and not drag_started:
@@ -2573,14 +2614,8 @@ class TabManager:  # {{{
             return
         boss.awaiting_window_drop = False
         opts = get_options()
-        min_w = opts.window_title_bar_min_windows
         for tm in boss.all_tab_managers:
             tm.mark_tab_bar_dirty()
-            for t in tm:
-                visible = sum(1 for _ in t.windows.iter_all_layoutable_groups(only_visible=True))
-                if not (min_w > 0 and visible >= min_w):
-                    t.force_show_title_bars = True
-                    t.relayout()
         title = str(w.title or '')
         fg = color_as_int(opts.window_title_bar_active_foreground or opts.active_tab_foreground)
         bg = color_as_int(opts.window_title_bar_active_background or opts.active_tab_background)
@@ -2594,6 +2629,7 @@ class TabManager:  # {{{
             log_error(f'Failed to start window drag: {e}')
             set_window_being_dragged()
             self._clear_force_show_title_bars()
+            boss._pane_arrangement_history().finish_drag(boss, False)
 
     def _set_drag_target_tab(self, tab_id: int) -> None:
         if self.window_drag_target_tab_id == tab_id:
@@ -2638,7 +2674,7 @@ class TabManager:  # {{{
             if source is None or source.windows.num_groups != 1 or source.id == h.tab_id:
                 return
         if (tab := self.tab_for_id(h.tab_id)) is not None:
-            if not h.source_is_window and not self.tab_drag_focus_before_hover and self.active_tab is not None:
+            if not self.tab_drag_focus_before_hover and self.active_tab is not None:
                 self.tab_drag_focus_before_hover = self.active_tab.id
                 self.tab_drag_history_before_hover = tuple(self.active_tab_history)
             self.set_active_tab(tab)
@@ -2702,42 +2738,51 @@ class TabManager:  # {{{
                 return win
         return None
 
-    def _pointer_in_title_bar_of(self, win: 'Window', y: int) -> bool:
-        if not win.show_title_bar:
-            return False
-        from .fast_data_types import cell_size_for_window
-
-        _, ch = cell_size_for_window(self.os_window_id)
-        g = win.geometry
-        tb_top = g.top if get_options().window_title_bar == 'top' else g.bottom - ch
-        return tb_top <= y < tb_top + ch
-
-    def _drop_direction_for(self, dest_window: 'Window', x: int, y: int) -> DropDirection:
-        "The edge of dest_window that the pointer at x, y is closest to, restricted to the layout axis"
+    def _drop_direction_for(self, dest_window: 'Window', x: int, y: int) -> DropDirection | None:
+        """Choose the nearest supported edge across the entire pane, including its center."""
         g = dest_window.geometry
-        dx = x - (g.left + g.right) / 2
-        dy = y - (g.top + g.bottom) / 2
-        active_tab = self.active_tab
-        mode = DragOverlayMode.free if active_tab is None else active_tab.current_layout.drag_overlay_mode
-        if mode is DragOverlayMode.axis_y:
-            return 'bottom' if dy > 0 else 'top'
-        if mode is DragOverlayMode.axis_x:
-            return 'right' if dx > 0 else 'left'
-        return ('right' if dx > 0 else 'left') if abs(dx) >= abs(dy) else ('bottom' if dy > 0 else 'top')
+        width, height = max(1, g.right - g.left), max(1, g.bottom - g.top)
+        nx, ny = (x - g.left) / width, (y - g.top) / height
+        tab = self.active_tab
+        mode = DragOverlayMode.free if tab is None else tab.current_layout.drag_overlay_mode
+        if mode is DragOverlayMode.full:
+            return None
+        candidates: list[tuple[float, DropDirection]] = []
+        if mode in (DragOverlayMode.free, DragOverlayMode.axis_x):
+            candidates.extend(((nx, 'left'), (1 - nx, 'right')))
+        if mode in (DragOverlayMode.free, DragOverlayMode.axis_y):
+            candidates.extend(((ny, 'top'), (1 - ny, 'bottom')))
+        return min(candidates)[1]
+
+    def _pane_drop_rectangle(self, window_id: int, target: Window, direction: DropDirection) -> tuple[int, int, int, int] | None:
+        window = get_boss().window_id_map.get(window_id)
+        tab = self.active_tab
+        return pane_drop_rectangle(tab.windows, tab.current_layout, window, target, direction) if tab and window else None
 
     def set_drag_over_me(self, over: bool) -> None:
-        """Keep the tab bar of this OS Window visible while a drag is over it, so that its "+"
-        button is reachable. Callers that classify a drop by position must do this before reading
-        the viewport regions, as it changes the size of the central region."""
+        """Expose drag navigation as an overlay, never resize terminals while hovering."""
+        if self.uses_native_tabs:
+            self.window_drag_over_me = over
+            self.drag_tab_bar_overlay = False
+            self.mark_tab_bar_dirty()
+            return
         if over == self.window_drag_over_me:
             return
+        if over:
+            self.drag_tab_bar_overlay = self.tab_bar_hidden or not self.tab_bar_should_be_visible or self.agent_sidebar_enabled
         self.window_drag_over_me = over
-        if not self.tab_bar_hidden:
-            self.layout_tab_bar()
-            self.resize(only_tabs=True)
+        self.mark_tab_bar_dirty()
+        self.tab_bar.layout()
+        if not over:
+            self.tab_bar.finish_drag_scroll()
+            self.drag_tab_bar_overlay = False
+            self.mark_tab_bar_dirty()
 
-    def _set_drag_target_window(self, window_id: int, quadrant: int = 0, direction: DropDirection | None = None) -> None:
-        """Highlight window_id's title bar as the drop target; 0 clears. quadrant!=0 shows quadrant overlay instead"""
+    def _set_drag_target_window(
+        self, window_id: int, quadrant: int = 0, direction: DropDirection | None = None,
+        rectangle: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """Draw a placeholder inside the current target pane, without changing live panes."""
         from .fast_data_types import set_window_drag_overlay
 
         boss = get_boss()
@@ -2745,7 +2790,7 @@ class TabManager:  # {{{
         prev_id = prev.window_id if prev else 0
         prev_quadrant = prev.quadrant if prev else 0
         prev_direction = prev.direction if prev else None
-        if prev_id == window_id and prev_quadrant == quadrant and prev_direction == direction:
+        if prev_id == window_id and prev_quadrant == quadrant and prev_direction == direction and (prev is None or prev.rectangle == rectangle):
             return
         if prev_id and (prev_w := boss.window_id_map.get(prev_id)):
             prev_w.is_drag_target = False
@@ -2754,11 +2799,8 @@ class TabManager:  # {{{
                 tab = prev_w.tabref()
                 prev_w.update_title_bar(is_active=tab is not None and tab.active_window is prev_w)
         if window_id and (new_w := boss.window_id_map.get(window_id)):
-            if quadrant == 5:
-                new_w.is_drag_target = True
-                new_w.update_title_bar(is_active=True)
-            set_window_drag_overlay(self.os_window_id, new_w.tab_id, window_id, quadrant)
-            self.window_being_dropped = WindowBeingDropped(window_id=window_id, quadrant=quadrant, direction=direction)
+            set_window_drag_overlay(self.os_window_id, new_w.tab_id, window_id, quadrant, *(rectangle or (0, 0, 0, 0)))
+            self.window_being_dropped = WindowBeingDropped(window_id, quadrant, direction, rectangle)
         else:
             self.window_being_dropped = None
 
@@ -2770,6 +2812,7 @@ class TabManager:  # {{{
             self._set_window_drop_tab_target()
             return
         from .fast_data_types import viewport_for_window
+        self.tab_bar.on_drag_motion(x, y)
 
         tab_bar = viewport_for_window(self.os_window_id)[1]
         if tab_bar.left <= x < tab_bar.right and tab_bar.top <= y < tab_bar.bottom:
@@ -2782,20 +2825,20 @@ class TabManager:  # {{{
         if dest_window is None or dest_window.id == window_id or active_tab is None:
             self._set_drag_target_window(0)
             return
-        if self._pointer_in_title_bar_of(dest_window, y):
-            # Title bar hover: full window + title bar highlight (swap)
-            self._set_drag_target_window(dest_window.id, 5)
-            return
         direction = self._drop_direction_for(dest_window, x, y)
-        # In full mode the whole window is highlighted, but the drop still inserts
-        # directionally, so the resolved direction has to be remembered.
-        quadrant = 6 if active_tab.current_layout.drag_overlay_mode is DragOverlayMode.full else quadrant_for_direction[direction]
-        self._set_drag_target_window(dest_window.id, quadrant, direction)
+        rectangle = self._pane_drop_rectangle(window_id, dest_window, direction) if direction else None
+        if direction is None or rectangle is None:
+            self._set_drag_target_window(0)
+            return
+        self._set_drag_target_window(dest_window.id, quadrant_for_direction[direction], direction, rectangle)
 
     def _insert_window_as_tab(self, window: Window, before_tab_id: int) -> None:
         "Put window into a tab of its own, placed before the tab before_tab_id, or last if zero"
         boss = get_boss()
         if (src_tab := window.tabref()) is None:
+            return
+        if is_macos and get_options().macos_native_tabs:
+            boss._move_window_to(window, target_tab_id='new', target_os_window_id=self.os_window_id)
             return
         if boss._sole_window_of_tab(src_tab) is window:
             # The window already has a tab of its own, move that tab instead,
@@ -2834,8 +2877,8 @@ class TabManager:  # {{{
         dest_window = self._find_window_at(x, y) if tab_target is None and in_central else None
         if dest_window is not None and dest_window.id == window_id:
             dest_window = None
-        on_title_bar = dest_window is not None and self._pointer_in_title_bar_of(dest_window, y)
-        direction = self._drop_direction_for(dest_window, x, y) if dest_window is not None and not on_title_bar else None
+        direction = self._drop_direction_for(dest_window, x, y) if dest_window is not None else None
+        rectangle = self._pane_drop_rectangle(window_id, dest_window, direction) if dest_window is not None and direction else None
         self._clear_force_show_title_bars()
         w = boss.window_id_map.get(window_id)
         if w is None:
@@ -2863,14 +2906,7 @@ class TabManager:  # {{{
                 boss._move_window_to(w, target_tab_id=active_tab.id)
             return
 
-        if direction is None:
-            if (src_tab := w.tabref()) is dest_window.tabref() and src_tab is not None:
-                # Same tab: swap positions
-                src_tab.swap_windows(w, dest_window)
-            else:
-                # Cross-tab title bar drop: move to the destination tab
-                boss._move_window_to(w, target_tab_id=active_tab.id)
-        else:
+        if direction is not None and rectangle is not None:
             boss._insert_window_in_direction(w, dest_window, direction)
 
     def update_progress(self) -> None:

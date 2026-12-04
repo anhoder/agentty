@@ -292,18 +292,20 @@ class TestPaneSwitcherNative(BaseTest):
     def test_probe_never_uses_python_flags_with_kitty_launcher(self):
         from types import SimpleNamespace
 
-        for frozen, embedded in ((False, True), (True, True), (False, False)):
+        for frozen, embedded in ((False, True), (True, True), (False, False), (True, False)):
             with self.subTest(frozen=frozen, embedded=embedded), \
                     patch.object(sys, 'frozen', frozen, create=True), \
                     patch.object(sys, 'kitty_run_data', {} if embedded else None, create=True), \
                     patch.object(sys, 'executable', '/fixture/kitty' if embedded else '/fixture/python'), \
                     patch.object(self, 'cmd_to_run_python_code', side_effect=lambda code: ['/fixture/kitty', '+runpy', code]), \
+                    patch('kitty_tests.pane_switcher_native.kitty_base_dir', '/fixture/resources/kitty'), \
+                    patch('kitty_tests.pane_switcher_native.native_probe_source', return_value='/* isolated launcher fixture */'), \
                     patch('kitty_tests.pane_switcher_native.shutil.which', return_value='/fixture/clang'), \
                     patch('kitty_tests.pane_switcher_native.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as run:
                 self.test_spatial_model_rendering_and_lifetime()
                 command = run.call_args.args[0]
                 # Guard the process-launch boundary: -c on kitty starts the GUI.
-                self.ae(command[:2], ['/fixture/kitty', '+runpy'] if embedded else ['/fixture/python', '-c'])
+                self.ae(command[:2], ['/fixture/kitty', '+runpy'] if embedded or frozen else ['/fixture/python', '-c'])
 
     def test_spatial_model_rendering_and_lifetime(self):
         if not shutil.which('clang'):

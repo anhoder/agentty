@@ -1188,7 +1188,8 @@ render_prepared_os_window_content(
     if (!partial) {
         draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
         br->is_dirty = false;
-        if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
+        if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs && !os_window->tab_bar_overlay)
+            draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
     }
     unsigned int num_of_visible_windows = 0;
     for (unsigned int i = 0; i < tab->num_windows; i++) {
@@ -1216,6 +1217,8 @@ render_prepared_os_window_content(
         }
     }
     if (!partial) draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+    if (!partial && os_window->tab_bar_overlay && TD.screen && !os_window->has_too_few_tabs)
+        draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
     return active_window;
 }
 
@@ -1233,13 +1236,16 @@ render_prepared_os_window(
     if (!os_window->pane_animation.reuse_content)
         active_window = render_prepared_os_window_content(os_window, active_window_bg, num_visible_windows, all_windows_have_same_bg, now);
     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
+    draw_pane_drop_preview(os_window);
 #ifdef __APPLE__
     cocoa_update_search_overlay(os_window);
+    cocoa_update_pane_controls(os_window);
 #endif
     if (global_state.thumbnail_callback.os_window == os_window->id) {
         thumbnail_callback(os_window);
         global_state.thumbnail_callback.os_window = 0;
     }
+    draw_pane_drag_source(os_window);
 #ifdef __APPLE__
     if (preview_window_id && cocoa_pane_switcher_next_preview(os_window) == preview_window_id) {
         Window *preview_window = NULL;

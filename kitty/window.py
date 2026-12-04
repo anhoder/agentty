@@ -92,6 +92,7 @@ from .fast_data_types import (
     set_redirect_keys_to_overlay,
     set_window_logo,
     set_window_padding,
+    set_window_pane_controls_visible,
     set_window_render_data,
     set_window_title_bar_render_data,
     start_drag_with_data,
@@ -807,6 +808,7 @@ class Window:
     created_in_session_name: str = ''
     serialized_id: int = 0
     show_title_bar: bool = False  # must be set before calling set_geometry
+    pane_controls_visible: bool = False  # native controls overlay content without reserving terminal rows
     is_drag_target: bool = False  # highlight this window's title bar as a drop target
     child_died: bool = False
     # Set when the user confirmed closing this window or its tab
@@ -1194,7 +1196,9 @@ class Window:
         # Determine if we need a title bar and compute adjusted dimensions
         opts = get_options()
         position = opts.window_title_bar
-        show_tb = self.show_title_bar and new_geometry.ynum > 1
+        show_tb = self.show_title_bar and not is_macos and new_geometry.ynum > 1
+        if is_macos:
+            set_window_pane_controls_visible(self.os_window_id, self.tab_id, self.id, self.pane_controls_visible)
         pane_cell_width, pane_cell_height = cell_size_for_window(self.os_window_id, self.id)
         title_cell_width, title_cell_height = cell_size_for_window(self.os_window_id)
 
@@ -1295,6 +1299,11 @@ class Window:
 
         if update_ime_position:
             update_ime_position_for_window(self.id, True)
+
+    def title_bar_control_at(self, x: float, y: float) -> Literal['handle', 'title', 'menu'] | None:
+        if (pts := self._title_bar_screen) is not None:
+            return pts.control_at(x, y)
+        return None
 
     def update_title_bar(self, is_active: bool = False) -> None:
         if (pts := self._title_bar_screen) is None:

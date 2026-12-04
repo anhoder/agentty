@@ -9,6 +9,12 @@ To update |kitty|, :doc:`follow the instructions <binary>`.
 Recent major new features
 ---------------------------
 
+- Arrange live panes across tabs and OS Windows using visible titlebar handles,
+  explicit insertion targets and placeholders confined to the current target pane.
+  Add searchable movement actions and arrangement undo; cancel without changing
+  the layout. On macOS, new-tab drops honor native tabs, and dragging a pane out
+  creates an independent OS Window with a position preview.
+
 - macOS: Grow the Switch pane overview with pane count, capped at 1440 by 960
   points and the host window's available space.
 

@@ -56,6 +56,7 @@ typedef enum {
 void cocoa_focus_window(void *w);
 bool cocoa_prepare_pane_animation(void *os_window, monotonic_t now);
 void cocoa_update_search_overlay(void *os_window);
+void cocoa_update_pane_controls(void *os_window);
 // Refresh pane-local live command markers after toggling the Screen setting.
 void cocoa_update_command_blocks(id_type os_window_id, id_type window_id);
 // OSWindow pointers, not NSWindow/GLFWwindow pointers. Rows contain a pane ID,
@@ -64,6 +65,7 @@ void cocoa_update_command_blocks(id_type os_window_id, id_type window_id);
 // Direction is 0 to cycle, or 1=left, 2=top, 3=right, 4=bottom. Completion calls
 // boss.pane_switcher_done(tab_id, selected_id), or 0 on cancel; focus stays put.
 bool cocoa_show_pane_switcher(void *os_window, id_type tab_id, PyObject *rows, id_type active_id, int delta, int direction);
+bool cocoa_show_pane_actions(unsigned long long os_window_id, unsigned long long window_id);
 // Called once per render frame, including after all previews have been supplied,
 // to validate the switcher's lifetime. Zero means no pending preview. A matching
 // set_preview completes that request; zero dimensions mark it unavailable.

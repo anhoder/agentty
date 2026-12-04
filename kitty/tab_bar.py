@@ -27,11 +27,15 @@ from .fast_data_types import (
     Color,
     Region,
     Screen,
+    add_timer,
     cell_size_for_window,
     get_boss,
     get_options,
+    mark_os_window_dirty,
+    monotonic,
     pt_to_px,
     replace_c0_codes_except_nl_space_tab,
+    remove_timer,
     set_tab_bar_render_data,
     split_into_graphemes,
     update_tab_bar_edge_colors,
@@ -817,6 +821,11 @@ class TabBar:
     def __init__(self, os_window_id: int):
         self.os_window_id = os_window_id
         self.last_laid_out_tabs: Sequence[TabBarData] = ()
+        self.drag_scroll_offset = 0
+        self._drag_scroll_direction = 0
+        self._drag_scroll_deadline = 0.0
+        self._drag_scroll_position = (0, 0)
+        self._drag_scroll_timer: int | None = None
         self.num_tabs = 1
         self.data_buffer_size = 0
         self.blank_rects: tuple[Border, ...] = ()
@@ -1073,10 +1082,93 @@ class TabBar:
     def update(self, data: Sequence[TabBarData]) -> bool:
         if not self.laid_out_once:
             return False
+        self.last_laid_out_tabs = data
+        num_tabs = sum(t.tab_id > 0 for t in data)
+        self.drag_scroll_offset = min(self.drag_scroll_offset, max(0, num_tabs - 1))
+        visible_data = data[self.drag_scroll_offset:] if self.drag_scroll_offset else data
         with caching_titles():
-            ans = self.update_vertical(data) if self.is_vertical else self.update_horizontal(data)
+            ans = self.update_vertical(visible_data) if self.is_vertical else self.update_horizontal(visible_data)
+        if self.drag_scroll_offset:
+            s = self.screen
+            s.cursor.x = s.cursor.y = 0
+            s.cursor.fg, s.cursor.bg = self.active_fg, self.active_bg
+            s.draw('<' if not self.is_vertical else '^')
+            s.cursor.fg = s.cursor.bg = 0
         self.apply_selection()  # redrawing erased it
         return ans
+
+    def _next_hidden_tab_id(self) -> int:
+        _, spans = self._drop_spans(0, 0)
+        if not spans:
+            return 0
+        last_visible = spans[-1][0]
+        found = False
+        for tab in self.last_laid_out_tabs:
+            if tab.tab_id <= 0:
+                continue
+            if found:
+                return tab.tab_id
+            found = tab.tab_id == last_visible
+        return 0
+
+    def _stop_drag_scroll_timer(self) -> None:
+        if self._drag_scroll_timer is not None:
+            remove_timer(self._drag_scroll_timer)
+            self._drag_scroll_timer = None
+        self._drag_scroll_direction = 0
+
+    def on_drag_motion(self, x: int, y: int, now: float | None = None) -> bool:
+        """Scroll overflowing tabs after an edge dwell, without resizing any pane.
+
+        Native motion arms a repeating timer, so holding still at an edge keeps
+        scrolling. Returns whether the visible tab viewport advanced on this call.
+        """
+        self._drag_scroll_position = x, y
+        direction = 0
+        if self.laid_out_once and self.contains(x, y):
+            g = self.window_geometry
+            coordinate = y - g.top if self.is_vertical else x - g.left
+            length = g.bottom - g.top if self.is_vertical else g.right - g.left
+            cell_size = self.cell_height if self.is_vertical else self.cell_width
+            edge = min(length / 3, max(24, 2 * cell_size))
+            if coordinate < edge and self.drag_scroll_offset:
+                direction = -1
+            elif coordinate >= length - edge and self._next_hidden_tab_id():
+                direction = 1
+        if not direction:
+            self._stop_drag_scroll_timer()
+            return False
+        now = monotonic() if now is None else now
+        if direction != self._drag_scroll_direction:
+            self._drag_scroll_direction = direction
+            self._drag_scroll_deadline = now + 0.35
+        if self._drag_scroll_timer is None:
+            self._drag_scroll_timer = add_timer(self._drag_scroll_tick, 0.1, True)
+        if now < self._drag_scroll_deadline:
+            return False
+        self._drag_scroll_deadline = now + 0.2
+        self.drag_scroll_offset += direction
+        self.cancel_selection()
+        self.update(self.last_laid_out_tabs)
+        mark_os_window_dirty(self.os_window_id)
+        return True
+
+    def _drag_scroll_tick(self, timer_id: int) -> None:
+        if timer_id != self._drag_scroll_timer:
+            return
+        x, y = self._drag_scroll_position
+        if self.on_drag_motion(x, y):
+            # Reclassify the stationary pointer against the newly visible tabs.
+            get_boss().on_drop_move(self.os_window_id, x, y, True, False)
+
+    def finish_drag_scroll(self) -> bool:
+        self._stop_drag_scroll_timer()
+        if not self.drag_scroll_offset:
+            return False
+        self.drag_scroll_offset = 0
+        self.update(self.last_laid_out_tabs)
+        mark_os_window_dirty(self.os_window_id)
+        return True
 
     def contains(self, x: float, y: float) -> bool:
         g = self.window_geometry
@@ -1128,16 +1220,15 @@ class TabBar:
         s = self.screen
         last_tab = data[-1] if data else None
         ed = ExtraData()
-        self.last_laid_out_tabs = data
 
         def draw_tab(i: int, tab: TabBarData, cell_ranges: list[TabExtent], max_tab_length: int) -> None:
-            ed.prev_tab = data[i - 1] if i > 0 else None
+            ed.prev_tab = data[i - 1] if i > 0 else self.last_laid_out_tabs[self.drag_scroll_offset - 1] if self.drag_scroll_offset else None
             ed.next_tab = data[i + 1] if i + 1 < len(data) else None
             s.cursor.bg = as_rgb(self.draw_data.tab_bg(tab))
             s.cursor.fg = as_rgb(self.draw_data.tab_fg(tab))
             s.cursor.bold, s.cursor.italic = self.active_font_style if tab.is_active else self.inactive_font_style
             before = s.cursor.x
-            end = self.draw_func(self.draw_data, s, tab, before, max_tab_length, i + 1, tab is last_tab, ed)
+            end = self.draw_func(self.draw_data, s, tab, before, max_tab_length, self.drag_scroll_offset + i + 1, tab is last_tab, ed)
             s.cursor.bg = s.cursor.fg = 0
             cell_ranges.append(TabExtent(tab_id=tab.tab_id, x=CellRange(before, end)))
             if not ed.for_layout and tab is not last_tab and s.cursor.x > s.columns - max_tab_lengths[i + 1]:
@@ -1227,7 +1318,6 @@ class TabBar:
 
     def update_vertical(self, data: Sequence[TabBarData]) -> bool:
         s = self.screen
-        self.last_laid_out_tabs = data
         self.tab_extents = ()
         self.vertical_tab_spacing = 0
         s.cursor.x = s.cursor.y = 0
@@ -1259,11 +1349,11 @@ class TabBar:
             s.cursor.x = 0
             s.cursor.y = row
             ed = ExtraData()
-            ed.prev_tab = data[i - 1] if i > 0 else None
+            ed.prev_tab = data[i - 1] if i > 0 else self.last_laid_out_tabs[self.drag_scroll_offset - 1] if self.drag_scroll_offset else None
             ed.next_tab = data[i + 1] if i + 1 < len(data) else None
             ed.for_layout = for_layout
             dd = self.draw_data._replace(max_tab_title_lines=min(max_tab_lines, s.lines - row), wrap_width=wrap_width)
-            self.draw_func(dd, s, t, 0, max_tab_length, i + 1, True, ed)
+            self.draw_func(dd, s, t, 0, max_tab_length, self.drag_scroll_offset + i + 1, True, ed)
             return min(max_tab_lines, max(1, s.cursor.y - row + 1))
 
         # Measure how many lines each title actually needs, so that tabs can be
@@ -1329,29 +1419,35 @@ class TabBar:
         before = self.tab_drop_insert_before if self.tab_drop_insert_before is not None else self.window_drop_insert_before
         if before is None:
             return
-        extents = tuple(te for te in self.tab_extents if te.tab_id > 0)
-        idx = next((i for i, te in enumerate(extents) if te.tab_id == before), len(extents))
         s = self.screen
+        _, spans = self._drop_spans(0, 0)
+        slots = self._window_drop_slots(spans)
+        slot = next(((start, end) for tab_id, start, end in slots if tab_id == before), None)
+        if slot is None:
+            return
+        start, end = slot
         s.cursor.fg, s.cursor.bg = self.active_fg, self.active_bg
-        s.cursor.bold, s.cursor.italic = False, False
+        s.cursor.bold, s.cursor.italic = True, False
         if self.is_vertical:
-            prev_end = extents[idx - 1].y.end if idx else -1
+            extents = tuple(te for te in self.tab_extents if te.tab_id > 0)
+            idx = next((i for i, te in enumerate(extents) if te.tab_id == before), len(extents))
+            previous_end = extents[idx - 1].y.end if idx else -1
             next_start = extents[idx].y.start if idx < len(extents) else s.lines
-            # Prefer a blank line next to the insertion point, so no tab title is hidden
-            occupied = {y for te in self.tab_extents for y in range(te.y.start, te.y.end + 1)}
-            candidates = range(next_start - 1, prev_end, -1) if idx == 0 else range(prev_end + 1, next_start)
-            if (gap := next((y for y in candidates if y not in occupied and 0 <= y < s.lines), None)) is None:
-                # Crowded tab bar, mark just the first cell of the tab after the insertion point
-                s.cursor.x, s.cursor.y = 0, max(0, min(s.lines - 1, next_start if idx < len(extents) else prev_end + 1))
-                s.draw('▶')
-            else:
-                s.cursor.x, s.cursor.y = 0, gap
-                s.draw('━' * s.columns)
+            row = min(s.lines - 1, max(0, previous_end + 1 if idx else next_start - 1))
+            occupied = any(te.y.start <= row <= te.y.end for te in self.tab_extents)
+            # Use a full placeholder in a gap; a trailing badge in a crowded row
+            # keeps the destination tab's leading title text identifiable.
+            width = max(1, min(s.columns - 2, 9)) if occupied else s.columns
+            s.cursor.x, s.cursor.y = s.columns - width, row
         else:
-            coordinate = extents[idx].x.start if idx < len(extents) else (extents[-1].x.end + 1 if extents else 0)
-            s.cursor.x, s.cursor.y = min(s.columns - 1, coordinate), 0
-            s.draw('┃')
+            column = min(s.columns - 1, max(0, int(start // self.cell_width)))
+            stop = min(s.columns, max(column + 1, math.ceil(end / self.cell_width)))
+            width = stop - column
+            s.cursor.x, s.cursor.y = column, 0
+        label = '[New tab]' if width >= 9 else '+ Tab' if width >= 5 else '[+]' if width >= 3 else '+'
+        s.draw(label.center(width))
         s.cursor.fg = s.cursor.bg = 0
+        s.cursor.bold = False
 
     def align_with_factor(self, factor: int = 1) -> None:
         if not self.tab_extents:
@@ -1364,6 +1460,7 @@ class TabBar:
             self.tab_extents = tuple(te.shifted(x=shift) for te in self.tab_extents)
 
     def destroy(self) -> None:
+        self._stop_drag_scroll_timer()
         self.screen.reset_callbacks()
         del self.screen
 
@@ -1414,19 +1511,34 @@ class TabBar:
         for tab_id, start, end in spans:
             if coordinate < (start + end) / 2:
                 return tab_id
-        return 0
+        return self._next_hidden_tab_id()
+
+    def _window_drop_slots(self, spans: Sequence[tuple[int, int, int]]) -> list[tuple[int, float, float]]:
+        """Stable insertion slots in pixels, disjoint from every tab's merge body."""
+        cell_size = self.cell_height if self.is_vertical else self.cell_width
+        limit = (self.screen.lines if self.is_vertical else self.screen.columns) * cell_size
+        slots: list[tuple[int, float, float]] = []
+        previous_end = 0.0
+        for tab_id, start, end in spans:
+            edge = min((end - start) / 3, max(24, 2 * cell_size, (end - start) * 0.2))
+            slots.append((tab_id, previous_end, start + edge))
+            previous_end = end - edge
+        slots.append((self._next_hidden_tab_id(), previous_end, float(limit)))
+        return slots
 
     def window_drop_target_at(self, x: int, y: int) -> WindowDropTarget:
-        """The middle 80% of a tab accepts a window. Its outer 10% and gaps insert a new tab.
-        Called only for points inside the tab bar viewport, including its blank margins."""
+        """Generous boundary slots create a tab; the disjoint center merges into a tab.
+        Called only for points inside the tab bar viewport, including its blank margins.
+        The regions depend on the resting layout, never on the current drag state."""
         if not self.laid_out_once:
             return WindowDropTarget(before_tab_id=0)
         coordinate, spans = self._drop_spans(x, y)
-        for i, (tab_id, start, end) in enumerate(spans):
-            if coordinate < start + (end - start) * 0.1:
-                return WindowDropTarget(before_tab_id=tab_id)
-            if coordinate < end - (end - start) * 0.1:
-                return WindowDropTarget(tab_id=tab_id)
+        for before, start, end in self._window_drop_slots(spans):
             if coordinate < end:
-                return WindowDropTarget(before_tab_id=spans[i + 1][0] if i + 1 < len(spans) else 0)
+                if coordinate >= start or start == 0:
+                    return WindowDropTarget(before_tab_id=before)
+                break
+        for tab_id, start, end in spans:
+            if start <= coordinate < end:
+                return WindowDropTarget(tab_id=tab_id)
         return WindowDropTarget(before_tab_id=0)

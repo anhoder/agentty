@@ -10,6 +10,7 @@ from math import ceil, isfinite
 from typing import Any, ClassVar, NamedTuple, cast
 
 from kitty.borders import BorderColor
+from kitty.constants import is_macos
 from kitty.fast_data_types import BOTTOM_EDGE, RIGHT_EDGE, Region, get_options, set_active_window, viewport_for_window
 from kitty.options.types import Options
 from kitty.types import DockEdge, DockSpec, Edges, NeighborsMap, WindowGeometry, WindowMapper, WindowResizeDragData, dock_edges, opposite_dock_edge
@@ -714,10 +715,12 @@ class Layout:
         show_title_bar = force_show or (min_windows > 0 and len(visible_groups) >= min_windows)
         for wg in visible_groups:
             for w in wg.windows:
-                w.show_title_bar = show_title_bar
+                w.show_title_bar = show_title_bar and not is_macos
+                w.pane_controls_visible = show_title_bar and is_macos
         for wg in all_windows.iter_dock_groups():
             for w in wg.windows:
                 w.show_title_bar = False
+                w.pane_controls_visible = False
         if all_windows.groups:
             self.do_layout(all_windows)
         self.layout_docks(all_windows)

@@ -3,18 +3,19 @@
 
 import os
 from functools import lru_cache
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from .constants import config_dir
 from .fast_data_types import (
     DECAWM,
     Screen,
     get_options,
+    wcswidth,
 )
 from .rgb import color_as_sgr, color_from_int, to_color
-from .tab_bar import draw_attributed_string, safe_builtins
+from .tab_bar import draw_attributed_string, safe_builtins, truncate_line
 from .types import WindowGeometry, run_once
-from .utils import color_as_int, log_error
+from .utils import color_as_int, log_error, sgr_sanitizer_pat
 
 
 @lru_cache
@@ -163,12 +164,28 @@ class WindowTitleBarScreen:
         self.os_window_id = os_window_id
         self.cell_width = cell_width
         self.screen = Screen(None, 1, 10, 0, cell_width, cell_height)
+        self.visible = False
         self.screen.reset_mode(DECAWM)
 
     def layout(self, geometry: WindowGeometry) -> None:
-        ncells = max(4, (geometry.right - geometry.left) // self.cell_width)
+        ncells = max(1, (geometry.right - geometry.left) // self.cell_width)
         self.screen.resize(1, ncells)
         self.geometry = geometry
+
+    @property
+    def control_cells(self) -> tuple[int, int]:
+        """The exclusive end of the handle and the start of the menu, in cells."""
+        columns = self.screen.columns
+        menu_width = 3 if columns >= 5 else 1
+        return min(2, columns - menu_width), columns - menu_width
+
+    def control_at(self, x: float, y: float) -> Literal['handle', 'title', 'menu'] | None:
+        g = self.geometry
+        if not self.visible or not (g.left <= x < g.right and g.top <= y < g.bottom):
+            return None
+        column = min(self.screen.columns - 1, int((x - g.left) // self.cell_width))
+        handle_end, menu_start = self.control_cells
+        return 'handle' if column < handle_end else 'menu' if column >= menu_start else 'title'
 
     def render(self, data: WindowTitleData, progress_percent: str) -> str:
         opts = get_options()
@@ -217,13 +234,27 @@ class WindowTitleBarScreen:
             _report_template_failure(template, str(e))
             title = data.title
 
-        align = opts.window_title_bar_align
+        title_str = str(title)
+        self.visible = bool(title_str)
+        s.cursor.bold = s.cursor.italic = False
         s.erase_in_line(2, False)
-        draw_attributed_string((title_str := str(title)), s)
-        title_len = s.cursor.x
-        if align != 'left' and (pad := max(0, (s.columns - title_len) // (2 if align == 'center' else 1))):
-            s.cursor.x = 0
-            s.insert_characters(pad)
-            s.cursor.x = 0
-            s.erase_characters(pad)
+        if not self.visible:
+            return title_str
+        handle_end, menu_start = self.control_cells
+        title_width = menu_start - handle_end
+        if title_width:
+            title_len = max(0, wcswidth(sgr_sanitizer_pat().sub('', title_str)))
+            visible_title = truncate_line(title_str, title_width) if title_len > title_width else title_str
+            title_len = min(title_len, title_width)
+            align = opts.window_title_bar_align
+            pad = (title_width - title_len) // (2 if align == 'center' else 1) if align != 'left' else 0
+            s.cursor.x = handle_end + pad
+            draw_attributed_string(visible_title, s)
+        # Keep controls independent of the title's SGR styling and clipping.
+        s.cursor.fg, s.cursor.bg = fg, bg
+        s.cursor.bold = s.cursor.italic = False
+        s.cursor.x = 0
+        s.draw('::'[:handle_end])
+        s.cursor.x = menu_start
+        s.draw(' … ' if s.columns - menu_start == 3 else '…')
         return title_str
