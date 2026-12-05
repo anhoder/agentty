@@ -5135,7 +5135,14 @@ set_image_for_dragging_item(NSDraggingItem *draggingItem, const GLFWimage *thumb
             if (glfw_window && glfw_window->ns.view) {
                 NSRect contentRect = [glfw_window->ns.view frame];
                 NSPoint cursor = NSMakePoint(glfw_window->virtualCursorPosX, contentRect.size.height - glfw_window->virtualCursorPosY);
-                [draggingItem setDraggingFrame:NSMakeRect(cursor.x, cursor.y, pointSize.width, pointSize.height) contents:nil];
+                NSRect drag_frame = NSMakeRect(cursor.x, cursor.y, pointSize.width, pointSize.height);
+                // Panes are grabbed by the control in their top-right corner,
+                // so the thumbnail continues down-left from the pointer like
+                // the pane it came from instead of covering the content to the
+                // right of the cursor.
+                if (pane_arrangement_drag_type() == PANE_ARRANGEMENT_DRAG)
+                    drag_frame.origin = NSMakePoint(cursor.x - pointSize.width, cursor.y - pointSize.height);
+                [draggingItem setDraggingFrame:drag_frame contents:nil];
             } else {
                 [draggingItem setDraggingFrame:NSMakeRect(0, 0, pointSize.width, pointSize.height) contents:nil];
             }
@@ -5538,6 +5545,10 @@ _glfwPlatformCancelDrag(_GLFWwindow *window UNUSED) {
 
 void
 _glfwPlatformFreeDragSourceData(void) {
+    // Every drag path ends here, including a session AppKit tears down without
+    // delivering endedAtPoint. Restore any tab bar the drag borrowed for its
+    // native insertion preview before the drag state disappears.
+    clear_native_pane_drag();
     if (drag_finish_timer) {
         [drag_finish_timer invalidate];
         drag_finish_timer = nil;

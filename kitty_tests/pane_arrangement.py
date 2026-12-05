@@ -485,11 +485,11 @@ class TestPaneArrangement(BaseTest):
         self.ae(tuple(self.other.windows.active_group_history), pane_history)
         boss.add_os_window.assert_not_called()
 
-    def test_native_hover_rejects_stale_source_own_tab_and_unsplittable_tab_drag(self):
+    def test_native_hover_rejects_stale_sources_and_unsplittable_tab_drag(self):
         boss = self.native_hover_boss()
         with patch('kitty.boss.get_window_being_dragged', return_value=(10, True)), \
                 patch('kitty.boss.get_tab_being_dragged', return_value=(self.tab.id, True)):
-            for oid, kind, identifier in ((1, 'pane', 10), (99, 'pane', 10), (2, 'pane', 99),
+            for oid, kind, identifier in ((99, 'pane', 10), (2, 'pane', 99),
                                           (2, 'tab', self.tab.id), (2, 'other', 10)):
                 self.assertFalse(Boss.native_tab_drag_hover(boss, oid, kind, identifier, True))
             self.tab.windows.remove_window(self.panes[1])
@@ -500,6 +500,21 @@ class TestPaneArrangement(BaseTest):
             boss.window_id_map[10] = self.panes[0]
             self.assertFalse(Boss.native_tab_drag_hover(boss, 2, 'pane', 10, True))
         boss.set_active_window.assert_not_called()
+
+    def test_native_hover_can_return_to_source_tab_before_release(self):
+        boss = self.native_hover_boss()
+        with patch('kitty.boss.get_window_being_dragged', return_value=(10, True)):
+            self.assertTrue(Boss.native_tab_drag_hover(boss, 2, 'pane', 10, False))
+            self.assertTrue(Boss.native_tab_drag_hover(boss, 2, 'pane', 10, True))
+            self.assertIs(boss.active_window, self.other.active_window)
+            # Moving back onto the tab the drag started from re-selects it
+            # without cancelling the drag or losing the source pane.
+            self.assertTrue(Boss.native_tab_drag_hover(boss, 1, 'pane', 10, False))
+            self.assertTrue(Boss.native_tab_drag_hover(boss, 1, 'pane', 10, True))
+            self.assertIs(boss.active_window, self.panes[0])
+            self.assertIs(self.panes[0].tabref(), self.tab)
+            Boss._finish_native_drag_focus(boss, False)
+        self.assertIs(boss.active_window, self.panes[0])
 
     def test_native_hover_successful_cross_tab_move_keeps_destination_and_live_pane(self):
         for direction in ('left', 'right', 'top', 'bottom'):

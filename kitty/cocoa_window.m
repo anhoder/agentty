@@ -7,6 +7,7 @@
 
 
 #include "state.h"
+#include "colors.h"
 #include "cleanup.h"
 #include "cocoa_window.h"
 #include "crypto.h"
@@ -1449,6 +1450,9 @@ kitty_pane_drag_type(BOOL tab) {
 @property(nonatomic, copy) NSString *incomingTitle;
 @property(nonatomic) NSUInteger activeIndex;
 @property(nonatomic) NSUInteger hoverIndex;
+@property(nonatomic) CGFloat barHeight;
+@property(nonatomic) NSRect hoverRect;
+- (void)drawSwitchHintIn:(NSRect)chip;
 @end
 
 @implementation KittyNativeTabDropPreview
@@ -1462,37 +1466,53 @@ kitty_pane_drag_type(BOOL tab) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect bounds = self.bounds;
+    CGFloat bar_height = self.barHeight > 0 ? MIN(self.barHeight, NSHeight(bounds)) : NSHeight(bounds);
+    NSRect bar = NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - bar_height, NSWidth(bounds), bar_height);
     NSUInteger count = self.titles.count;
-    CGFloat button_width = MIN(NSHeight(bounds), NSWidth(bounds));
-    CGFloat available = MAX(0, NSWidth(bounds) - button_width);
-    if (!count || available <= 0 || NSHeight(bounds) <= 0) return;
+    CGFloat button_width = MIN(NSHeight(bar), NSWidth(bar));
+    CGFloat available = MAX(0, NSWidth(bar) - button_width);
+    if (!count || available <= 0 || NSHeight(bar) <= 0) return;
     BOOL hovering = self.hoverIndex != NSNotFound;
+    if (hovering) {
+        // Replace the hovered tab's label with the switch hint, using the same
+        // foreground/background colours the tab itself would use.
+        NSRect chip = NSIntersectionRect(self.hoverRect, bar);
+        if (NSIsEmptyRect(chip)) {
+            NSUInteger index = MIN(self.hoverIndex, count - 1);
+            CGFloat tab_width = available / count;
+            chip = NSMakeRect(NSMinX(bar) + index * tab_width, NSMinY(bar), tab_width, NSHeight(bar));
+            chip = NSInsetRect(chip, 3, 4);
+        }
+        [self drawSwitchHintIn:chip];
+        return;
+    }
     NSUInteger incoming = MIN(count, (NSUInteger)llround(self.insertionX * count / available));
-    NSUInteger displayed_count = count + (hovering ? 0 : 1);
+    NSUInteger displayed_count = count + 1;
     CGFloat tab_width = available / displayed_count;
     [[NSColor windowBackgroundColor] setFill];
-    NSRectFill(bounds);
+    NSRectFill(bar);
     NSMutableParagraphStyle *paragraph = [[[NSMutableParagraphStyle alloc] init] autorelease];
     paragraph.alignment = NSTextAlignmentCenter;
     paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
     NSFont *font = [NSFont systemFontOfSize:12];
     for (NSUInteger i = 0; i < displayed_count; i++) {
-        BOOL placeholder = !hovering && i == incoming;
-        NSUInteger original = hovering ? i : (i < incoming ? i : i - 1);
-        BOOL hovered = hovering && i == self.hoverIndex;
+        BOOL placeholder = i == incoming;
+        NSUInteger original = i < incoming ? i : i - 1;
         BOOL active = !placeholder && original == self.activeIndex;
-        NSRect cell = NSMakeRect(NSMinX(bounds) + i * tab_width, NSMinY(bounds), tab_width, NSHeight(bounds));
-        if (placeholder || hovered || active) {
-            NSColor *fill = placeholder || hovered ? [[NSColor selectedControlColor] colorWithAlphaComponent:0.18] : [NSColor controlBackgroundColor];
-            [fill setFill]; NSRectFill(NSInsetRect(cell, 1, 1));
-        }
-        [[NSColor separatorColor] setFill];
-        NSRectFill(NSMakeRect(NSMaxX(cell) - 1, NSMinY(cell) + 4, 1, MAX(0, NSHeight(cell) - 8)));
-        if (placeholder || hovered) {
+        NSRect cell = NSMakeRect(NSMinX(bar) + i * tab_width, NSMinY(bar), tab_width, NSHeight(bar));
+        // Rounded chips with gaps mimic the native macOS tab bar instead of a
+        // flat strip of cells with separators.
+        NSRect chip = NSInsetRect(cell, 3, 4);
+        CGFloat radius = MIN(6, NSHeight(chip) / 2);
+        if (placeholder) [[[NSColor selectedControlColor] colorWithAlphaComponent:0.16] setFill];
+        else if (active) [[NSColor controlBackgroundColor] setFill];
+        else [[[NSColor controlBackgroundColor] colorWithAlphaComponent:0.72] setFill];
+        NSBezierPath *chip_path = [NSBezierPath bezierPathWithRoundedRect:chip xRadius:radius yRadius:radius];
+        [chip_path fill];
+        if (placeholder) {
             [[NSColor controlAccentColor] setStroke];
-            NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(cell, 1.5, 2) xRadius:4 yRadius:4];
-            if (placeholder) { CGFloat dash[] = {4, 3}; [outline setLineDash:dash count:2 phase:0]; }
-            outline.lineWidth = 1; [outline stroke];
+            CGFloat dash[] = {4, 3}; [chip_path setLineDash:dash count:2 phase:0];
+            chip_path.lineWidth = 1; [chip_path stroke];
         }
         NSString *title = placeholder ? (self.incomingTitle.length ? self.incomingTitle : @"New Tab") : self.titles[original];
         NSRect text = NSInsetRect(cell, MIN(10, tab_width / 4), 0);
@@ -1503,10 +1523,32 @@ kitty_pane_drag_type(BOOL tab) {
     }
     [[NSColor secondaryLabelColor] setStroke];
     NSBezierPath *plus = [NSBezierPath bezierPath];
-    CGFloat x = NSMaxX(bounds) - button_width / 2, y = NSMidY(bounds), radius = MIN(4, button_width / 4);
+    CGFloat x = NSMaxX(bar) - button_width / 2, y = NSMidY(bar), radius = MIN(4, button_width / 4);
     [plus moveToPoint:NSMakePoint(x - radius, y)]; [plus lineToPoint:NSMakePoint(x + radius, y)];
     [plus moveToPoint:NSMakePoint(x, y - radius)]; [plus lineToPoint:NSMakePoint(x, y + radius)];
     plus.lineWidth = 1; [plus stroke];
+}
+
+// Replace the hovered tab's label with the switch hint. AppKit still lays out
+// and moves the native tab button; this only paints inside its frame.
+- (void)drawSwitchHintIn:(NSRect)chip {
+    if (NSIsEmptyRect(chip)) return;
+    NSRect bubble = NSInsetRect(chip, 1, 1);
+    CGFloat radius = MIN(6, NSHeight(bubble) / 2);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:bubble xRadius:radius yRadius:radius];
+    [[NSColor controlBackgroundColor] setFill];
+    [path fill];
+    NSString *hint = @"Hover to switch tab";
+    NSMutableParagraphStyle *align = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    align.alignment = NSTextAlignmentCenter;
+    align.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSFont *font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+    NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:[NSColor labelColor], NSParagraphStyleAttributeName:align};
+    NSRect text = NSInsetRect(bubble, 8, 0);
+    NSSize text_size = [hint sizeWithAttributes:attrs];
+    text.origin.y = NSMidY(bubble) - text_size.height / 2;
+    text.size.height = MIN(NSHeight(bubble), text_size.height);
+    [hint drawWithRect:text options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine attributes:attrs context:nil];
 }
 - (void)dealloc { [_titles release]; [_incomingTitle release]; [super dealloc]; }
 @end
@@ -1514,7 +1556,7 @@ kitty_pane_drag_type(BOOL tab) {
 static NSWindow *native_tab_drag_window;
 static KittyNativeTabDropPreview *native_tab_drag_preview;
 static NSWindowTabbingMode native_tab_drag_original_mode;
-static BOOL native_tab_drag_original_bar_visible;
+static BOOL native_tab_drag_original_bar_visible, native_tab_drag_bar_forced;
 static unsigned long long native_tab_drag_target_id;
 static NSTimer *native_tab_hover_timer;
 static unsigned long long native_tab_hover_target_id, native_tab_hover_source_id;
@@ -1580,9 +1622,18 @@ native_tab_drag_hover(unsigned long long target, NSInteger kind, unsigned long l
     return accepted > 0;
 }
 
+// -[NSWindowTabGroup isTabBarVisible] can report the pre-change state while
+// AppKit swaps the selected tab, which happens on every hover activation. A
+// group with more than one window always owns a strip; geometry rejects a
+// strip the user actually hid (zero height), so treat the group as visible
+// instead of dropping the drag target or toggling the real bar.
+static BOOL
+native_tab_bar_is_visible(NSWindow *window) {
+    return window.tabGroup.isTabBarVisible || window.tabGroup.windows.count > 1;
+}
+
 // AppKit exposes tab order and bar visibility, but not individual tab views.
-// Derive the bar from the unobscured content and the standard title frame,
-// without depending on AppKit's private view hierarchy or class names.
+// Derive the bar from the unobscured content and the standard title frame.
 static NSRect
 native_tab_bar_rect(NSWindow *window) {
     NSRect standard_content = [NSWindow contentRectForFrameRect:window.frame
@@ -1590,6 +1641,68 @@ native_tab_bar_rect(NSWindow *window) {
     CGFloat top = NSMaxY(standard_content);
     CGFloat bottom = [window convertPointToScreen:NSMakePoint(0, NSMaxY(window.contentLayoutRect))].y;
     return NSMakeRect(NSMinX(window.frame), bottom, NSWidth(window.frame), MAX(0, top - bottom));
+}
+
+// The native tab bar does not expose tab-button geometry. The private
+// NSTabButton views are the only exact source; read them by class name and
+// fall back to geometric cells when discovery fails (or AppKit renames them).
+static NSArray<NSView *> *
+native_tab_buttons(NSWindow *window) {
+    NSView *root = window.contentView.superview;
+    if (!root) return nil;
+    NSMutableArray<NSView *> *buttons = [NSMutableArray array];
+    NSMutableArray<NSView *> *stack = [NSMutableArray arrayWithObject:root];
+    NSUInteger inspected = 0;
+    while (stack.count && inspected++ < 2048) {
+        NSView *view = [stack lastObject];
+        [stack removeLastObject];
+        NSString *name = NSStringFromClass(view.class);
+        if ([name isEqualToString:@"NSTabButton"] || [name hasSuffix:@"TabButton"]) {
+            [buttons addObject:view];
+            continue;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    [buttons sortUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+        CGFloat ax = [a convertRect:a.bounds toView:nil].origin.x;
+        CGFloat bx = [b convertRect:b.bounds toView:nil].origin.x;
+        if (ax < bx) return NSOrderedAscending;
+        if (ax > bx) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return buttons.count ? buttons : nil;
+}
+
+static NSArray<NSValue *> *
+native_tab_button_rects(NSWindow *window) {
+    NSArray<NSView *> *buttons = native_tab_buttons(window);
+    if (!buttons) return nil;
+    NSMutableArray<NSValue *> *ans = [NSMutableArray arrayWithCapacity:buttons.count];
+    for (NSView *view in buttons) {
+        NSRect in_window = [view convertRect:view.bounds toView:nil];
+        NSRect in_screen = [window convertRectToScreen:in_window];
+        if (NSWidth(in_screen) < 8 || NSHeight(in_screen) < 8) continue;
+        [ans addObject:[NSValue valueWithRect:in_screen]];
+    }
+    return ans.count ? ans : nil;
+}
+
+static NSWindow *native_tab_frames_window;
+static NSUInteger native_tab_frames_count;
+static NSArray<NSValue *> *native_tab_frames;
+
+static NSArray<NSValue *> *
+native_tab_cached_frames(NSWindow *window, NSUInteger count) {
+    if (native_tab_frames_window == window && native_tab_frames_count == count) return native_tab_frames;
+    [native_tab_frames release];
+    native_tab_frames = [native_tab_button_rects(window) retain];
+    native_tab_frames_window = window;
+    native_tab_frames_count = count;
+    if (native_tab_frames.count != count) {
+        [native_tab_frames release];
+        native_tab_frames = nil;
+    }
+    return native_tab_frames;
 }
 
 static void
@@ -1607,11 +1720,28 @@ clear_native_tab_drag_preview(void) {
     [native_tab_drag_preview removeFromSuperview];
     if (native_tab_drag_target_id) native_tab_pane_drop(native_tab_drag_target_id, 1, 0, NO, NO);
     native_tab_drag_target_id = 0;
+    native_tab_drag_preview.hoverRect = NSZeroRect;
+    BOOL forced = native_tab_drag_bar_forced;
+    native_tab_drag_bar_forced = NO;
+    [native_tab_frames release];
+    native_tab_frames = nil;
+    native_tab_frames_window = nil;
+    native_tab_frames_count = 0;
     if (!native_tab_drag_window) return;
     NSWindow *window = native_tab_drag_window;
     native_tab_drag_window = nil;
-    if (window.tabGroup.isTabBarVisible != native_tab_drag_original_bar_visible) [window toggleTabBar:nil];
-    window.tabbingMode = native_tab_drag_original_mode;
+    NSWindowTabbingMode original_mode = native_tab_drag_original_mode;
+    // The bar was hidden before the drag, so the only thing that can have shown
+    // it is our own toggle. Toggle it off unconditionally: comparing against
+    // -[NSWindowTabGroup isTabBarVisible] can skip this when AppKit has not
+    // caught up with the forced toggle, leaving an empty icon-only bar above
+    // the terminal — a tab bar with one tab has no chip to draw. Only a window
+    // that is still alone owns this bar; a tab group's shared strip can be
+    // visible even while the selected window transiently reports otherwise.
+    if (forced && window.tabGroup.windows.count <= 1) {
+        [window toggleTabBar:nil];
+        window.tabbingMode = original_mode;
+    }
     [window release];
 }
 
@@ -1686,7 +1816,7 @@ static BOOL update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long 
     NSWindow *window = native_tab_window_at_point(point);
     NSArray<NSWindow *> *windows = window.tabGroup.windows;
     NSUInteger index;
-    if (!OPT(macos_native_tabs) || !window.tabGroup.isTabBarVisible ||
+    if (!OPT(macos_native_tabs) || !native_tab_bar_is_visible(window) ||
             !native_tab_hover_slot(point, native_tab_bar_rect(window), windows.count, &index) ||
             native_tab_os_window_id(windows[index]) != native_tab_hover_target_id) {
         clear_native_tab_drag();
@@ -1711,7 +1841,7 @@ update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source,
     NSWindow *window = native_tab_window_at_point(point);
     if (!window || !(window.styleMask & NSWindowStyleMaskTitled)) { clear_native_tab_drag(); return NO; }
     NSRect bar = native_tab_bar_rect(window);
-    CGFloat header_bottom = window.tabGroup.isTabBarVisible ? NSMinY(bar) :
+    CGFloat header_bottom = native_tab_bar_is_visible(window) ? NSMinY(bar) :
         [window convertPointToScreen:NSMakePoint(0, NSMaxY(window.contentLayoutRect))].y -
         (NSMaxY(window.frame) - NSMaxY([NSWindow contentRectForFrameRect:window.frame
             styleMask:window.styleMask & ~NSWindowStyleMaskFullSizeContentView]));
@@ -1722,10 +1852,15 @@ update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source,
         clear_native_tab_drag_preview();
         native_tab_drag_window = [window retain];
         native_tab_drag_original_mode = window.tabbingMode;
-        native_tab_drag_original_bar_visible = window.tabGroup.isTabBarVisible;
+        native_tab_drag_original_bar_visible = native_tab_bar_is_visible(window);
+        // A tab group's bar is shared by every tab. Revealing or hiding it
+        // here can fight AppKit's own selection changes (hover activation swaps
+        // the selected window mid-drag) and leave a real strip hidden after
+        // release, so only a lone window is forced for its own drop preview.
+        native_tab_drag_bar_forced = !native_tab_drag_original_bar_visible && window.tabGroup.windows.count <= 1;
         // A lone independent window normally disallows automatic grouping.
         // Reveal its real AppKit bar only for this drag; never create a window.
-        if (!native_tab_drag_original_bar_visible) {
+        if (native_tab_drag_bar_forced) {
             window.tabbingMode = NSWindowTabbingModeAutomatic;
             [window toggleTabBar:nil];
         }
@@ -1743,14 +1878,35 @@ update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source,
     NSUInteger index;
     BOOL before;
     CGFloat insertion_x;
-    if (!window.tabGroup.isTabBarVisible || !native_tab_drop_slot(slot_point, bar, windows.count, &index, &before, &insertion_x)) {
+    if (!native_tab_bar_is_visible(window) || !native_tab_drop_slot(slot_point, bar, windows.count, &index, &before, &insertion_x)) {
         clear_native_tab_drag(); return NO;
     }
     NSWindow *target = windows[index];
     unsigned long long target_id = native_tab_os_window_id(target);
     if (!target_id) { clear_native_tab_drag(); return NO; }
-    NSUInteger hover_index;
-    BOOL hovering = native_tab_hover_slot(point, bar, windows.count, &hover_index);
+    NSUInteger hover_index = NSNotFound;
+    BOOL hovering = NO;
+    NSRect hover_tab_rect = NSZeroRect;
+    NSArray<NSValue *> *tab_rects = native_tab_cached_frames(window, windows.count);
+    if (tab_rects) {
+        for (NSValue *value in tab_rects) {
+            if (!NSIntersectsRect(value.rectValue, bar)) { tab_rects = nil; break; }
+        }
+    }
+    if (tab_rects) {
+        for (NSUInteger i = 0; i < tab_rects.count; i++) {
+            NSRect r = tab_rects[i].rectValue;
+            if (NSPointInRect(point, r)) {
+                hover_index = i;
+                hover_tab_rect = r;
+                CGFloat fraction = (point.x - NSMinX(r)) / MAX(1, NSWidth(r));
+                hovering = fraction >= 0.2 && fraction < 0.8;
+                break;
+            }
+        }
+    } else {
+        hovering = native_tab_hover_slot(point, bar, windows.count, &hover_index);
+    }
     if (hovering) {
         target = windows[hover_index];
         target_id = native_tab_os_window_id(target);
@@ -1804,9 +1960,33 @@ update_native_tab_drag(NSPoint point, NSInteger kind, unsigned long long source,
     if (!native_tab_drag_preview) native_tab_drag_preview = [[KittyNativeTabDropPreview alloc] initWithFrame:NSZeroRect];
     NSView *frame_view = window.contentView.superview;
     NSRect local_bar = [window convertRectFromScreen:bar];
-    native_tab_drag_preview.frame = [frame_view convertRect:local_bar fromView:nil];
+    // When native button frames are available, use their union for the hover
+    // preview so the on-tab hint is never clipped by the estimated bar.
+    NSRect preview_rect = local_bar;
+    CGFloat bar_height = NSHeight(local_bar);
+    if (hovering && tab_rects) {
+        NSRect native_bar = NSZeroRect;
+        BOOL first = YES;
+        for (NSValue *value in tab_rects) {
+            NSRect r = [window convertRectFromScreen:value.rectValue];
+            native_bar = first ? r : NSUnionRect(native_bar, r);
+            first = NO;
+        }
+        if (!first) { preview_rect = native_bar; bar_height = NSHeight(native_bar); }
+    }
+    native_tab_drag_preview.frame = [frame_view convertRect:preview_rect fromView:nil];
+    native_tab_drag_preview.barHeight = bar_height;
     native_tab_drag_preview.insertionX = insertion_x;
     native_tab_drag_preview.hoverIndex = hovering ? hover_index : NSNotFound;
+    NSRect hover_local = NSZeroRect;
+    if (hovering && !NSIsEmptyRect(hover_tab_rect)) {
+        NSRect hover_window = [window convertRectFromScreen:hover_tab_rect];
+        NSRect hover_frame = [frame_view convertRect:hover_window fromView:nil];
+        NSRect preview_frame = native_tab_drag_preview.frame;
+        hover_local = NSMakeRect(hover_frame.origin.x - NSMinX(preview_frame),
+            hover_frame.origin.y - NSMinY(preview_frame), hover_frame.size.width, hover_frame.size.height);
+    }
+    native_tab_drag_preview.hoverRect = hover_local;
     NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:windows.count];
     for (NSWindow *tab_window in windows) {
         NSString *title = tab_window.tab.title.length ? tab_window.tab.title : tab_window.title;
@@ -1873,50 +2053,162 @@ cocoa_show_pane_actions(unsigned long long os_window_id, unsigned long long wind
     return true;
 }
 
+// Controls sit on terminal content, not on window chrome, so legibility must
+// follow the pane's own background rather than the system appearance. A light
+// system with a dark terminal theme would otherwise paint dark icons on dark
+// content once the opaque bezel is gone.
+static bool
+pane_background_is_dark(const Window *pane) {
+    const ColorProfile *profile = pane->render_data.screen ? pane->render_data.screen->color_profile : NULL;
+    if (!profile) return false;
+    ARGB32 background = {.val = colorprofile_to_color(profile, profile->overridden.default_bg, profile->configured.default_bg).rgb};
+    return rgb_luminance(background) < 140;
+}
+
 static const void *kitty_pane_controls_key = &kitty_pane_controls_key;
 
+// Resting controls sit on top of live terminal output, so keep them as quiet
+// as text the user is not interacting with. The icon reaches full contrast only
+// while the pointer is over it, matching the hover-only bezel.
+static NSColor *
+pane_control_resting_tint(void) {
+    return NSColor.tertiaryLabelColor;
+}
+
+// Controls stay fully hidden while the pointer is elsewhere and fade in over
+// this many points as it approaches, so they never compete with terminal text.
+static const CGFloat pane_control_reveal_radius = 28;
+
+static CGFloat
+pane_control_reveal_alpha(NSPoint point, NSRect bounds) {
+    CGFloat dx = MAX(MAX(NSMinX(bounds) - point.x, point.x - NSMaxX(bounds)), 0);
+    CGFloat dy = MAX(MAX(NSMinY(bounds) - point.y, point.y - NSMaxY(bounds)), 0);
+    CGFloat distance = sqrt(dx * dx + dy * dy);
+    if (distance >= pane_control_reveal_radius) return 0;
+    CGFloat t = 1 - distance / pane_control_reveal_radius;
+    return t * t * (3 - 2 * t);  // smoothstep, full opacity inside the control
+}
+
+@protocol KittyPaneRevealGroup
+- (void)updateRevealForWindowPoint:(NSPoint)point;
+@end
+
 @interface KittyPaneControlButton : NSButton {
-    NSTrackingArea *hover_tracking_area;
+    NSTrackingArea *hover_tracking_area, *proximity_tracking_area;
     id_type pane_id, os_window_id;
-    BOOL drag_control;
+    BOOL drag_control, hovered, dark_content, chrome_applied;
 }
 @property(nonatomic) id_type paneID;
 @property(nonatomic) id_type osWindowID;
 @property(nonatomic) BOOL dragControl;
+@property(nonatomic) BOOL darkContent;
+@property(nonatomic, readonly) BOOL hovered;
+// Both controls of a pane reveal as one unit; the owner computes the shared
+// opacity so the drag handle and menu never fade in separately.
+@property(nonatomic, assign) id<KittyPaneRevealGroup> revealGroup;
++ (Class)cellClass;
 - (void)activatePane:(id)sender;
 - (void)showPaneActions:(id)sender;
 @end
 
+// The controls float over arbitrary terminal content, so the icon carries the
+// affordance: no resting bezel, only a quiet rounded backdrop on hover/press.
+// Replaces the opaque square that read as a foreign white box on colored panes.
+@interface KittyPaneControlButtonCell : NSButtonCell
+@end
+
+@implementation KittyPaneControlButtonCell
+- (void)drawBezelWithFrame:(NSRect)frame inView:(NSView *)view {
+    KittyPaneControlButton *button = (KittyPaneControlButton *)view;
+    if (!self.enabled || !(button.hovered || self.highlighted)) return;
+    NSColor *color = [NSColor labelColor];
+    [[color colorWithAlphaComponent:self.highlighted ? 0.14 : 0.08] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(frame, 2, 2) xRadius:5 yRadius:5] fill];
+}
+@end
+
 @implementation KittyPaneControlButton
 @synthesize paneID = pane_id, osWindowID = os_window_id, dragControl = drag_control;
++ (Class)cellClass { return [KittyPaneControlButtonCell class]; }
+- (BOOL)hovered { return hovered; }
+- (BOOL)darkContent { return dark_content; }
+- (void)setDarkContent:(BOOL)dark {
+    if (chrome_applied && dark_content == dark) return;
+    chrome_applied = YES;
+    dark_content = dark;
+    self.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    self.contentTintColor = hovered ? NSColor.labelColor : pane_control_resting_tint();
+    self.needsDisplay = YES;
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)canBecomeKeyView { return NO; }
 - (void)dealloc {
     if (hover_tracking_area) [self removeTrackingArea:hover_tracking_area];
-    [hover_tracking_area release];
+    if (proximity_tracking_area) [self removeTrackingArea:proximity_tracking_area];
+    [hover_tracking_area release]; [proximity_tracking_area release];
     [super dealloc];
 }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (hover_tracking_area) [self removeTrackingArea:hover_tracking_area];
-    [hover_tracking_area release];
+    if (proximity_tracking_area) [self removeTrackingArea:proximity_tracking_area];
+    [hover_tracking_area release]; [proximity_tracking_area release];
     hover_tracking_area = [[NSTrackingArea alloc] initWithRect:NSZeroRect
         options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
         owner:self userInfo:nil];
     [self addTrackingArea:hover_tracking_area];
+    // A larger area without NSTrackingInVisibleRect, so the fade starts while
+    // the pointer is still approaching the control.
+    proximity_tracking_area = [[NSTrackingArea alloc] initWithRect:NSInsetRect(self.bounds, -pane_control_reveal_radius, -pane_control_reveal_radius)
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow
+        owner:self userInfo:nil];
+    [self addTrackingArea:proximity_tracking_area];
 }
 - (void)resetCursorRects {
     [super resetCursorRects];
     [self addCursorRect:self.visibleRect cursor:drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor];
 }
+- (void)updateRevealAlpha:(NSEvent *)event {
+    if (self.revealGroup) {
+        [self.revealGroup updateRevealForWindowPoint:event.locationInWindow];
+        return;
+    }
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat alpha = hovered ? 1 : pane_control_reveal_alpha(point, self.bounds);
+    if (fabs(alpha - self.alphaValue) > 0.001) self.alphaValue = alpha;
+}
 - (void)mouseEntered:(NSEvent *)event {
+    BOOL proximity = event.trackingArea == proximity_tracking_area;
+    if (!proximity && !hovered) {
+        hovered = YES;
+        self.contentTintColor = NSColor.labelColor;
+        self.needsDisplay = YES;
+    }
+    [self updateRevealAlpha:event];
+    if (!proximity) [(drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor) set];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    [self updateRevealAlpha:event];
+    if (event.trackingArea != proximity_tracking_area) [(drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor) set];
+}
+- (void)cursorUpdate:(NSEvent *)event {
     (void)event;
     [(drag_control ? NSCursor.openHandCursor : NSCursor.arrowCursor) set];
 }
-- (void)mouseMoved:(NSEvent *)event { [self mouseEntered:event]; }
-- (void)cursorUpdate:(NSEvent *)event { [self mouseEntered:event]; }
-- (void)mouseExited:(NSEvent *)event { (void)event; [NSCursor.arrowCursor set]; }
+- (void)mouseExited:(NSEvent *)event {
+    if (event.trackingArea == proximity_tracking_area) {
+        if (!hovered) self.alphaValue = 0;
+        return;
+    }
+    if (hovered) {
+        hovered = NO;
+        self.contentTintColor = pane_control_resting_tint();
+        self.needsDisplay = YES;
+    }
+    [self updateRevealAlpha:event];
+    [NSCursor.arrowCursor set];
+}
 - (void)activatePane:(id)sender {
     (void)sender;
     PyGILState_STATE gil = PyGILState_Ensure();
@@ -1960,13 +2252,14 @@ static const void *kitty_pane_controls_key = &kitty_pane_controls_key;
 }
 @end
 
-@interface KittyPaneControls : NSObject {
+@interface KittyPaneControls : NSObject <KittyPaneRevealGroup> {
     KittyPaneControlButton *drag_button, *menu_button;
     BOOL seen;
 }
 @property(nonatomic, retain) KittyPaneControlButton *dragButton;
 @property(nonatomic, retain) KittyPaneControlButton *menuButton;
 @property(nonatomic) BOOL seen;
+- (void)updateRevealForWindowPoint:(NSPoint)point;
 @end
 
 @implementation KittyPaneControls
@@ -1975,6 +2268,18 @@ static const void *kitty_pane_controls_key = &kitty_pane_controls_key;
     [drag_button removeFromSuperview]; [menu_button removeFromSuperview];
     [drag_button release]; [menu_button release];
     [super dealloc];
+}
+- (void)updateRevealForWindowPoint:(NSPoint)point {
+    // Distance is measured to the pair's combined row, so both buttons share
+    // exactly the same opacity at every pointer position instead of each
+    // control fading according to its own edge.
+    NSView *view = drag_button.superview ? drag_button.superview : menu_button.superview;
+    if (!view) return;
+    NSRect row = menu_button.frame;
+    if (!drag_button.hidden) row = NSUnionRect(drag_button.frame, menu_button.frame);
+    CGFloat alpha = (drag_button.hovered || menu_button.hovered) ? 1 : pane_control_reveal_alpha([view convertPoint:point fromView:nil], row);
+    if (fabs(alpha - drag_button.alphaValue) > 0.001) drag_button.alphaValue = alpha;
+    if (fabs(alpha - menu_button.alphaValue) > 0.001) menu_button.alphaValue = alpha;
 }
 @end
 
@@ -2008,7 +2313,8 @@ new_pane_control_button(id_type os_window_id, id_type pane_id, BOOL drag) {
     button.showsBorderOnlyWhileMouseInside = NO;
     button.imagePosition = NSImageOnly;
     button.imageScaling = NSImageScaleProportionallyDown;
-    button.contentTintColor = NSColor.labelColor;
+    button.contentTintColor = pane_control_resting_tint();
+    button.alphaValue = 0;  // revealed only as the pointer approaches
     button.title = @"";
     button.focusRingType = NSFocusRingTypeNone;
     button.target = button;
@@ -2019,7 +2325,7 @@ new_pane_control_button(id_type os_window_id, id_type pane_id, BOOL drag) {
     if (@available(macOS 11.0, *)) {
         NSImage *image = [NSImage imageWithSystemSymbolName:drag ? @"line.3.horizontal" : @"ellipsis" accessibilityDescription:button.accessibilityLabel];
         button.image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:14
-            weight:NSFontWeightSemibold scale:NSImageSymbolScaleMedium]];
+            weight:NSFontWeightMedium scale:NSImageSymbolScaleMedium]];
     } else {
         button.image = [NSImage imageNamed:drag ? NSImageNameListViewTemplate : NSImageNameActionTemplate];
     }
@@ -2036,7 +2342,10 @@ cocoa_update_pane_controls(void *ptr) {
     NSMutableDictionary<NSNumber *, KittyPaneControls *> *controls = objc_getAssociatedObject(window, kitty_pane_controls_key);
     for (KittyPaneControls *item in controls.objectEnumerator) {
         item.seen = NO;
-        if (osw->pane_animation.active) item.dragButton.hidden = item.menuButton.hidden = YES;
+        if (osw->pane_animation.active) {
+            item.dragButton.alphaValue = item.menuButton.alphaValue = 0;
+            item.dragButton.hidden = item.menuButton.hidden = YES;
+        }
     }
     if (osw->pane_animation.active) return;
     CGFloat scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
@@ -2064,12 +2373,18 @@ cocoa_update_pane_controls(void *ptr) {
                 item = [[[KittyPaneControls alloc] init] autorelease];
                 item.dragButton = new_pane_control_button(osw->id, pane->id, YES);
                 item.menuButton = new_pane_control_button(osw->id, pane->id, NO);
+                item.dragButton.revealGroup = item;
+                item.menuButton.revealGroup = item;
                 controls[key] = item;
                 [content addSubview:item.dragButton];
                 [content addSubview:item.menuButton];
             }
             item.seen = YES;
-            item.dragButton.hidden = NSIsEmptyRect(drag_frame);
+            BOOL dark = pane_background_is_dark(pane);
+            item.dragButton.darkContent = dark;
+            item.menuButton.darkContent = dark;
+            BOOL drag_hidden = NSIsEmptyRect(drag_frame);
+            item.dragButton.hidden = drag_hidden;
             item.menuButton.hidden = NO;
             if (!NSEqualRects(item.dragButton.frame, drag_frame)) item.dragButton.frame = drag_frame;
             if (!NSEqualRects(item.menuButton.frame, menu_frame)) item.menuButton.frame = menu_frame;

@@ -202,9 +202,15 @@ With :opt:`macos_native_tabs` enabled, drag previews use the macOS native tab
 bar, never kitty's internal tab bar. The full-width preview shows existing tab
 titles and an incoming-tab placeholder at insertion positions. Hover over the
 middle of another native tab for 0.6 seconds to select it, then keep holding
-the mouse and drag into a pane to choose a split position. Tab edges and the
-window titlebar retain new-tab insertion. Leaving the bar clears its preview;
-canceling the drag restores the original tab and focus.
+the mouse and drag into a pane to choose a split position. Hover-to-switch
+leaves the native tab strip untouched and temporarily replaces the hovered
+tab's label with a larger switch hint using the tab's own foreground and
+background colours; new-tab insertion draws rounded tab chips matching the
+system tab bar, including the dashed placeholder and incoming title. Hovering
+back onto the tab the drag started from re-selects it, so the original tab can
+be restored without cancelling. Tab edges and the window titlebar retain
+new-tab insertion. Leaving the bar clears its preview; canceling the drag
+restores the original tab and focus.
 
 The same targets work in another OS Window of the same kitty process. On macOS,
 releasing a pane outside its window, away from another kitty drop target, creates

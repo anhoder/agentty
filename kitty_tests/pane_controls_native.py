@@ -83,11 +83,47 @@ static void require_rect(NSRect a, NSRect b, const char *message) {
 @end
 @interface ProbeColor : NSObject
 + (instancetype)labelColor;
++ (instancetype)secondaryLabelColor;
++ (instancetype)tertiaryLabelColor;
+- (instancetype)colorWithAlphaComponent:(CGFloat)alpha;
+- (void)setFill;
 @end
 @implementation ProbeColor
 + (instancetype)labelColor {
     static ProbeColor *color; if (!color) color = [[self alloc] init]; return color;
 }
++ (instancetype)secondaryLabelColor {
+    static ProbeColor *color; if (!color) color = [[self alloc] init]; return color;
+}
++ (instancetype)tertiaryLabelColor {
+    static ProbeColor *color; if (!color) color = [[self alloc] init]; return color;
+}
+- (instancetype)colorWithAlphaComponent:(CGFloat)alpha { (void)alpha; return self; }
+- (void)setFill {}
+@end
+
+@interface ProbeBezierPath : NSObject
++ (instancetype)bezierPathWithRoundedRect:(NSRect)rect xRadius:(CGFloat)x yRadius:(CGFloat)y;
+- (void)fill;
+@end
+@implementation ProbeBezierPath
++ (instancetype)bezierPathWithRoundedRect:(NSRect)rect xRadius:(CGFloat)x yRadius:(CGFloat)y {
+    (void)rect; (void)x; (void)y; return [[[self alloc] init] autorelease];
+}
+- (void)fill {}
+@end
+
+@interface ProbeAppearance : NSObject
+@property(copy) NSString *name;
++ (instancetype)appearanceNamed:(NSString *)name;
+@end
+@implementation ProbeAppearance
++ (instancetype)appearanceNamed:(NSString *)name {
+    ProbeAppearance *appearance = [[[self alloc] init] autorelease];
+    appearance.name = name;
+    return appearance;
+}
+- (void)dealloc { [_name release]; [super dealloc]; }
 @end
 
 @interface ProbeSymbolConfiguration : NSObject
@@ -136,9 +172,11 @@ static void require_rect(NSRect a, NSRect b, const char *message) {
 @property BOOL bordered, enabled;
 @property(assign) id target;
 @property SEL action;
-@property BOOL showsBorderOnlyWhileMouseInside, highlighted;
+@property BOOL showsBorderOnlyWhileMouseInside, highlighted, needsDisplay;
 @property NSFocusRingType focusRingType;
+@property CGFloat alphaValue;
 @property(retain) ProbeColor *contentTintColor;
+@property(retain) ProbeAppearance *appearance;
 - (void)mouseDown:(id)event;
 - (BOOL)acceptsFirstResponder;
 - (BOOL)acceptsFirstMouse:(id)event;
@@ -161,7 +199,7 @@ static void track_native_button(ProbeButton *button, id event);
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(id)event { (void)event; return NO; }
 - (void)dealloc {
-    [_title release]; [_toolTip release]; [_accessibilityLabel release]; [_accessibilityHelp release]; [_image release]; [super dealloc];
+    [_title release]; [_toolTip release]; [_accessibilityLabel release]; [_accessibilityHelp release]; [_image release]; [_appearance release]; [super dealloc];
 }
 
 - (void)highlight:(BOOL)highlighted { self.highlighted = highlighted; }
@@ -171,9 +209,16 @@ static void track_native_button(ProbeButton *button, id event);
 - (void)removeTrackingArea:(id)area { (void)area; }
 - (void)addCursorRect:(NSRect)rect cursor:(id)cursor { (void)rect; (void)cursor; }
 @end
+@interface ProbeButtonCell : NSObject
+@property BOOL enabled, highlighted;
+@end
+@implementation ProbeButtonCell
+@end
+
 @interface ProbeEvent : NSObject
 @property NSEventType type;
 @property NSPoint locationInWindow;
+@property(assign) id trackingArea;
 @end
 @implementation ProbeEvent
 @end
@@ -270,6 +315,8 @@ typedef struct {
     struct { bool active; } pane_animation;
 } OSWindow;
 static OSWindow state;
+static bool probe_pane_dark;
+static bool pane_background_is_dark(const Window *pane) { (void)pane; return probe_pane_dark; }
 static OSWindow *os_window_for_id(id_type value) { return value == state.id ? &state : NULL; }
 static void *glfwGetCocoaWindow(void *handle) { return handle; }
 static unsigned menu_calls, drag_calls, focus_calls;
@@ -300,10 +347,13 @@ static NSMutableDictionary *search_overlays;
 static NSMutableDictionary *search_overlays_for_window(ProbeWindow *window) { (void)window; return search_overlays; }
 #define NSView ProbeView
 #define NSButton ProbeButton
+#define NSButtonCell ProbeButtonCell
+#define NSBezierPath ProbeBezierPath
 #define NSWindow ProbeWindow
 #define NSImage ProbeImage
 #define NSImageSymbolConfiguration ProbeSymbolConfiguration
 #define NSColor ProbeColor
+#define NSAppearance ProbeAppearance
 #define NSEvent ProbeEvent
 #define KittySearchOverlay ProbeView
 #define NSCursor ProbeCursor
@@ -335,12 +385,14 @@ static NSMutableDictionary<NSNumber *, KittyPaneControls *> *controls(ProbeWindo
 static void require_image_only(KittyPaneControlButton *button, BOOL drag) {
     require(button.title.length == 0 && button.imagePosition == NSImageOnly, "pane title was displayed");
     require(button.image != nil && button.imageScaling == NSImageScaleProportionallyDown, "pane symbol missing or stretched");
-    require(button.bordered && !button.showsBorderOnlyWhileMouseInside, "pane buttons disappear without hover");
-    require(button.bezelStyle == NSBezelStyleSmallSquare, "pane buttons lost persistent native chrome");
-    require([button.contentTintColor isEqual:NSColor.labelColor], "pane icons lost high-contrast semantic tint");
+    require(button.bordered && !button.showsBorderOnlyWhileMouseInside, "pane buttons cannot draw a hover-only bezel");
+    require(button.bezelStyle == NSBezelStyleSmallSquare, "pane buttons lost native metrics");
+    require([KittyPaneControlButton cellClass] == [KittyPaneControlButtonCell class], "pane buttons lost their borderless hover bezel");
+    require([button.contentTintColor isEqual:NSColor.tertiaryLabelColor], "pane icons lost the quiet resting tint");
+    require(![button.contentTintColor isEqual:NSColor.secondaryLabelColor], "pane icons are not dimmer than secondary text");
     if (@available(macOS 11.0, *)) {
         require([button.image.symbol isEqualToString:drag ? @"line.3.horizontal" : @"ellipsis"], "wrong simple native symbol");
-        require(near(button.image.symbolConfiguration.pointSize, 14) && button.image.symbolConfiguration.weight == NSFontWeightSemibold,
+        require(near(button.image.symbolConfiguration.pointSize, 14) && button.image.symbolConfiguration.weight == NSFontWeightMedium,
             "pane icons lost readable size or weight");
     }
     require(button.accessibilityLabel.length && button.accessibilityHelp.length && button.toolTip.length,
@@ -363,6 +415,25 @@ static void geometry_scenarios(void) {
                 KittyPaneControls *item = controls(host)[@11];
                 require(item && host.contentView.children.count == 2, "pane acquired extra title row/container");
                 require_image_only(item.dragButton, YES); require_image_only(item.menuButton, NO);
+                require(item.dragButton.alphaValue == 0 && item.menuButton.alphaValue == 0, "idle pane controls are not hidden");
+                [item.menuButton updateTrackingAreas];
+                ProbeEvent *approach = [[[ProbeEvent alloc] init] autorelease];
+                approach.locationInWindow = NSMakePoint(NSMinX(item.dragButton.frame) - 10, NSMidY(item.menuButton.frame));
+                [item.menuButton mouseMoved:approach];
+                require(item.menuButton.alphaValue > 0 && item.menuButton.alphaValue < 1, "approaching did not fade in the pane control");
+                require(item.dragButton.alphaValue == item.menuButton.alphaValue, "pane controls faded in separately");
+                [item.menuButton mouseEntered:nil];
+                require([item.menuButton.contentTintColor isEqual:NSColor.labelColor], "hover did not strengthen the pane icon");
+                require(item.menuButton.alphaValue == 1 && item.dragButton.alphaValue == 1, "hover did not fully reveal both pane controls");
+                [item.menuButton mouseExited:nil];
+                require([item.menuButton.contentTintColor isEqual:NSColor.tertiaryLabelColor], "exiting hover kept the pane icon emphasized");
+                require(item.menuButton.alphaValue == 0 && item.dragButton.alphaValue == 0, "leaving the control did not hide the pair");
+                probe_pane_dark = true; cocoa_update_pane_controls(&state);
+                require(item.menuButton.darkContent && item.dragButton.darkContent, "dark pane did not switch controls to dark chrome");
+                require([item.menuButton.appearance.name isEqualToString:NSAppearanceNameDarkAqua], "dark pane kept light control appearance");
+                require([item.menuButton.contentTintColor isEqual:NSColor.tertiaryLabelColor], "dark chrome lost the quiet resting tint");
+                probe_pane_dark = false; cocoa_update_pane_controls(&state);
+                require(!item.menuButton.darkContent && [item.menuButton.appearance.name isEqualToString:NSAppearanceNameAqua], "light pane kept dark control appearance");
                 require(item.dragButton.superview == host.contentView && item.menuButton.superview == host.contentView,
                     "buttons are not the only terminal overlay hit targets");
                 CGFloat y = flipped ? 34 : 344;

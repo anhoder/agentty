@@ -1759,7 +1759,10 @@ class Boss:
             source = self._sole_window_of_tab(tab) if tab is not None else None
         else:
             return False
-        if source is None or target is None or source.os_window_id == os_window_id:
+        # The source's own tab is a valid hover target: after switching to
+        # another tab the pointer must be able to return before release
+        # without cancelling the drag.
+        if source is None or target is None:
             return False
         if not activate:
             return True

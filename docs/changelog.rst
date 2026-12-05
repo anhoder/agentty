@@ -15,6 +15,27 @@ Recent major new features
   the layout. On macOS, new-tab drops honor native tabs, and dragging a pane out
   creates an independent OS Window with a position preview.
 
+- macOS: Draw pane drag and actions controls as borderless, quiet toolbar icons
+  with a hover-only rounded backdrop. The pair stays hidden while the pointer
+  is elsewhere, fades in and out as one unit while it approaches or leaves, and
+  reaches full contrast under the pointer. They follow the pane background's
+  lightness, so they stay legible on light and dark terminal content instead of
+  reading as opaque white boxes.
+
+- macOS: Restore the native tab bar after a pane drag even when AppKit has not
+  yet reported the bar as shown. A lone window no longer keeps an empty,
+  icon-only tab strip above the terminal, and a tab group's shared strip is
+  never toggled when hover selection swaps the active tab mid-drag. Hovering
+  back onto the tab a pane drag started from re-selects it, and the
+  hover-to-switch no longer draws a mask over the tab strip; the hovered
+  tab's label is temporarily replaced by a larger hint using the tab's own
+  foreground and background colours. The insertion preview draws rounded tab
+  chips matching the system tab bar instead of a flat cell strip.
+
+- macOS: Anchor the pane drag thumbnail at the pointer's lower-left so it
+  continues the pane grabbed at its top-right handle instead of covering the
+  terminal to the right of the cursor.
+
 - macOS: Grow the Switch pane overview with pane count, capped at 1440 by 960
   points and the host window's available space.
 

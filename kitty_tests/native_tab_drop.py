@@ -28,6 +28,7 @@ class TestNativeTabDrop(BaseTest):
         hover_end = cocoa.index('\n@end', hover_start) + len('\n@end')
         production = cocoa[hover_start:hover_end] + '\n'
         production += '\n'.join(function(declaration) for declaration in (
+            'static BOOL\nnative_tab_bar_is_visible(',
             'static NSRect\nnative_tab_bar_rect(',
             'static void\ncancel_native_tab_hover(',
             'static void\nclear_native_tab_drag_preview(',
@@ -44,7 +45,7 @@ class TestNativeTabDrop(BaseTest):
         category_end = cocoa.index('\n@end', cocoa.index('@implementation NSWindow (KittyNativePaneTabDrag)', category_start))
         production += '\n' + cocoa[category_start:category_end + len('\n@end')]
         draw_start = cocoa.index('- (void)drawRect:(NSRect)dirtyRect {', cocoa.index('@implementation KittyNativeTabDropPreview'))
-        draw_end = cocoa.index('\n}', draw_start)
+        draw_end = cocoa.index('\n- (void)dealloc', draw_start)
         painter = '''
 @interface ProbePainter : NSObject
 @property NSRect bounds;
@@ -53,15 +54,19 @@ class TestNativeTabDrop(BaseTest):
 @property NSUInteger hoverIndex;
 @property(copy) NSString *incomingTitle;
 @property NSUInteger activeIndex;
+@property CGFloat barHeight;
+@property NSRect hoverRect;
 - (void)drawRect:(NSRect)dirtyRect;
+- (void)drawSwitchHintIn:(NSRect)chip;
 @end
 @implementation ProbePainter
-''' + cocoa[draw_start:draw_end + 2] + '\n@end\n'
+''' + cocoa[draw_start:draw_end] + '\n@end\n'
         # Only NSObject mocks are instantiated: no NSApplication, NSWindow,
         # screen, Window Server, preference access, or user's real tab groups.
         prelude = r'''
 #import <Cocoa/Cocoa.h>
 #include <assert.h>
+#include <string.h>
 
 @interface ProbeView : NSObject
 @property NSRect frame;
@@ -70,6 +75,8 @@ class TestNativeTabDrop(BaseTest):
 @property(copy) NSString *incomingTitle;
 @property NSUInteger activeIndex;
 @property NSUInteger hoverIndex;
+@property CGFloat barHeight;
+@property NSRect hoverRect;
 @property(retain) ProbeView *superview;
 @property BOOL attached;
 - (instancetype)initWithFrame:(NSRect)frame;
@@ -158,12 +165,16 @@ static NSPoint probe_pointer;
 @end
 
 @class ProbeWindow;
+static BOOL probe_invert_bar_visibility;
 @interface ProbeGroup : NSObject
-@property(getter=isTabBarVisible) BOOL tabBarVisible;
+@property BOOL tabBarVisible;
 @property(retain) NSArray<ProbeWindow *> *windows;
 @property(assign) ProbeWindow *selectedWindow;
 @end
 @implementation ProbeGroup
+// AppKit can still report the pre-toggle state right after toggleTabBar:. The
+// probe inverts the read to reproduce that lag for the cleanup assertions.
+- (BOOL)isTabBarVisible { return probe_invert_bar_visibility ? !self.tabBarVisible : self.tabBarVisible; }
 - (void)dealloc { [_windows release]; [super dealloc]; }
 @end
 
@@ -204,9 +215,9 @@ static ProbeWindow *probe_reorder_target, *probe_reorder_moved;
 }
 - (void)toggleTabBar:(id)sender {
     assert(!sender); probe_toggles++;
-    self.tabGroup.tabBarVisible = !self.tabGroup.isTabBarVisible;
+    self.tabGroup.tabBarVisible = !self.tabGroup.tabBarVisible;
     NSRect rect = self.contentLayoutRect;
-    rect.size.height += self.tabGroup.isTabBarVisible ? -24 : 24;
+    rect.size.height += self.tabGroup.tabBarVisible ? -24 : 24;
     self.contentLayoutRect = rect;
 }
 - (void)addTabbedWindow:(ProbeWindow *)window ordered:(NSWindowOrderingMode)order {
@@ -231,11 +242,12 @@ static ProbeWindow *probe_reorder_target, *probe_reorder_moved;
 @end
 static ProbeApp *probe_app;
 static BOOL probe_native_tabs = YES;
+static const CGFloat native_tab_hover_hint_height = 24;
 static BOOL native_tab_window_belongs_to_process(NSInteger number) { return number == 8; }
 static ProbeWindow *native_tab_drag_window;
 static ProbeView *native_tab_drag_preview;
 static NSWindowTabbingMode native_tab_drag_original_mode;
-static BOOL native_tab_drag_original_bar_visible;
+static BOOL native_tab_drag_original_bar_visible, native_tab_drag_bar_forced;
 static unsigned long long native_tab_drag_target_id;
 static unsigned long long probe_target, probe_source, probe_commit_result;
 static NSInteger probe_kind;
@@ -258,13 +270,13 @@ static unsigned long long native_tab_pane_drop(unsigned long long target, NSInte
 }
 static NSArray<ProbeWindow *> *probe_windows;
 static BOOL probe_source_alive = YES;
-static unsigned long long probe_source_owner = 2;
+static unsigned long long probe_reject_target = 2;
 static NSUInteger probe_hover_checks, probe_activations;
 static BOOL native_tab_drag_hover(unsigned long long target, NSInteger kind, unsigned long long source, BOOL activate) {
     probe_hover_checks++;
     ProbeWindow *destination = nil;
     for (ProbeWindow *window in probe_windows) if (native_tab_os_window_id(window) == target) destination = window;
-    if (!probe_accept || !probe_source_alive || !destination || target == probe_source_owner ||
+    if (!probe_accept || !probe_source_alive || !destination || target == probe_reject_target ||
             (kind == 2 && source != 66) || (kind == 1 && source != 55)) return NO;
     if (activate) {
         probe_activations++; destination.tabGroup.selectedWindow = destination;
@@ -286,6 +298,13 @@ static ProbeWindow *glfwGetCocoaWindow(ProbeWindow *handle) { return handle; }
 #define NSRunLoop ProbeRunLoop
 #define NSEvent ProbeEvent
 #define OPT(name) probe_native_tabs
+static id native_tab_frames_window;
+static NSUInteger native_tab_frames_count;
+static NSArray<NSValue *> *native_tab_frames;
+static NSArray<NSValue *> *probe_tab_frames;
+static NSArray<NSValue *> *native_tab_cached_frames(ProbeWindow *window, NSUInteger count) {
+    (void)window; (void)count; return probe_tab_frames;
+}
 '''
         scenarios = r'''
 static BOOL move_native_drag(NSPoint point, NSInteger kind, unsigned long long source, BOOL commit) {
@@ -341,6 +360,49 @@ int main(void) {
         assert(first.tabbingMode == NSWindowTabbingModeDisallowed);
         assert(!native_tab_drag_preview.attached && probe_clears == 1);
         clear_native_tab_drag(); assert(probe_clears == 1);
+
+        // A fast titlebar release can outrun AppKit's relayout: the forced
+        // toggle becomes visible after cleanup, while isTabBarVisible still
+        // reports the hidden pre-drag state. The drag must remember that it
+        // revealed the bar instead of trusting that read, or a lone window is
+        // left with an empty, icon-only tab strip.
+        first.tabGroup.windows = @[first];
+        first.tabGroup.tabBarVisible = NO;
+        first.tabbingMode = NSWindowTabbingModeDisallowed;
+        NSUInteger toggles_before_lag = probe_toggles;
+        assert(update_native_tab_drag(title, 1, 55, NO));
+        probe_invert_bar_visibility = YES;  // The forced show has not landed yet.
+        assert(!first.tabGroup.isTabBarVisible);
+        clear_native_tab_drag();
+        probe_invert_bar_visibility = NO;
+        assert(!first.tabGroup.isTabBarVisible);
+        assert(probe_toggles == toggles_before_lag + 2);
+        assert(first.tabbingMode == NSWindowTabbingModeDisallowed);
+        assert(!native_tab_drag_preview.attached);
+
+        // A tab group's strip is shared by every tab. Hover selection can swap
+        // the active tab mid-drag and make AppKit briefly report the strip as
+        // hidden; the drag must not turn that into toggling a real group's bar
+        // off, which left the strip gone after release.
+        first.tabGroup.windows = @[first, second];
+        second.tabGroup.windows = @[first, second];
+        first.contentLayoutRect = NSMakeRect(0, 0, 900, 548);
+        first.tabGroup.tabBarVisible = YES;
+        second.tabGroup.tabBarVisible = YES;
+        first.tabbingMode = NSWindowTabbingModeAutomatic;
+        NSUInteger toggles_before_group = probe_toggles;
+        probe_invert_bar_visibility = YES;
+        assert(update_native_tab_drag(title, 1, 55, NO));
+        assert(native_tab_drag_preview.attached);
+        probe_invert_bar_visibility = NO;
+        clear_native_tab_drag();
+        assert(!native_tab_drag_preview.attached);
+        assert(first.tabGroup.tabBarVisible && second.tabGroup.tabBarVisible);
+        assert(probe_toggles == toggles_before_group);
+        assert(first.tabbingMode == NSWindowTabbingModeAutomatic);
+        first.tabGroup.windows = @[first];
+        first.tabGroup.tabBarVisible = NO;
+        first.tabbingMode = NSWindowTabbingModeDisallowed;
 
         // Reject foreign windows covering kitty, unrecognized panes and
         // disabled native tabs; none can leave a hidden bar expanded.
@@ -440,7 +502,7 @@ int main(void) {
 
         // Changing native targets restarts the complete dwell, not just the
         // unspent portion of the previous target's timer.
-        probe_source_owner = 99;
+        probe_reject_target = 99;
         first.tabGroup.selectedWindow = first;
         assert(move_native_drag(first_center, 1, 55, NO));
         advance_tracking_clock(0.4);
@@ -452,9 +514,28 @@ int main(void) {
         assert(probe_activations == 2 && first.tabGroup.selectedWindow == second);
         clear_native_tab_drag();
 
+        // Native tab button frames, when AppKit exposes them, place the hover
+        // mask exactly and select the tab actually under the pointer instead
+        // of dividing the bar into equal cells. The first frame is narrow so
+        // the pointer's x falls in the other cell under equal division.
+        probe_tab_frames = @[[NSValue valueWithRect:NSMakeRect(-898, 650, 98, 20)],
+                             [NSValue valueWithRect:NSMakeRect(-790, 650, 780, 20)]];
+        first.tabGroup.windows = @[first, second];
+        first.tabGroup.tabBarVisible = YES;
+        second.tabGroup.tabBarVisible = YES;
+        first.tabGroup.selectedWindow = second;
+        probe_hit = 2;
+        assert(move_native_drag(NSMakePoint(-600, 660), 1, 55, NO));
+        assert(native_tab_drag_preview.hoverIndex == 1);
+        assert(NSEqualRects(native_tab_drag_preview.hoverRect, NSMakeRect(108, 0, 780, 20)));
+        clear_native_tab_drag();
+        probe_tab_frames = nil;
+
         // Only a one-pane whole Tab can spring-load another destination. A
-        // multi-pane Tab and a source's own native target are strict no-ops.
-        probe_source_owner = 2;
+        // multi-pane Tab and any target the Boss boundary rejects are strict
+        // no-ops; the source's own tab can be re-selected (covered in the
+        // Python hover tests).
+        probe_reject_target = 2;
         assert(!move_native_drag(first_center, 2, 77, NO));
         assert(pending_tracking_timers() == 0);
         advance_tracking_clock(0.7);
@@ -560,6 +641,7 @@ int main(void) {
         painter.activeIndex = 0;
         painter.hoverIndex = NSNotFound;
         painter.bounds = NSMakeRect(0, 0, 600, 28);
+        painter.barHeight = 28;
         for (NSUInteger mode = 0; mode < 5; mode++) {
             BOOL hovering = mode >= 3;
             painter.hoverIndex = hovering ? mode - 3 : NSNotFound;
@@ -569,23 +651,30 @@ int main(void) {
             [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
             [painter drawRect:painter.bounds];
             [NSGraphicsContext restoreGraphicsState];
-            for (NSInteger x = 0; x < 600; x++)
-                assert([bitmap colorAtX:x y:0].alphaComponent > 0.99); // Entire bar, not just insertion line.
-            // Hover paints only the existing tabs; insertion also paints the
-            // incoming placeholder. Every visible tile has its own title.
-            NSUInteger displayed = hovering ? 2 : 3;
-            for (NSUInteger tile = 0; tile < displayed; tile++) {
-                BOOL text_pixels = NO;
-                NSInteger center = (NSInteger)((tile + 0.5) * 572.0 / displayed);
-                NSColor *fill = [bitmap colorAtX:center y:3];
-                for (NSInteger x = center - 30; x < center + 30 && !text_pixels; x++)
-                    for (NSInteger y = 7; y < 21; y++)
-                        if (![[bitmap colorAtX:x y:y] isEqual:fill]) { text_pixels = YES; break; }
-                assert(text_pixels);
+            if (!hovering) {
+                // Insertion paints an opaque strip with titles and a dashed
+                // incoming placeholder across the whole bar.
+                for (NSInteger x = 0; x < 600; x++)
+                    assert([bitmap colorAtX:x y:0].alphaComponent > 0.99);
+                for (NSUInteger tile = 0; tile < 3; tile++) {
+                    BOOL text_pixels = NO;
+                    NSInteger center = (NSInteger)((tile + 0.5) * 572.0 / 3);
+                    NSColor *fill = [bitmap colorAtX:center y:3];
+                    for (NSInteger x = center - 30; x < center + 30 && !text_pixels; x++)
+                        for (NSInteger y = 7; y < 21; y++)
+                            if (![[bitmap colorAtX:x y:y] isEqual:fill]) { text_pixels = YES; break; }
+                    assert(text_pixels);
+                }
+            } else {
+                // Hover replaces the hovered tab's label with the hint using
+                // the tab's own foreground/background colours.
+                NSInteger center = (NSInteger)((mode - 3 + 0.5) * 572.0 / 2);
+                assert([bitmap colorAtX:center y:14].alphaComponent > 0.5);
+                assert([bitmap colorAtX:590 y:14].alphaComponent < 0.05);
             }
         }
-        // The hover target, not an incoming placeholder, is highlighted.
-        // Changing incoming title/insertion position cannot alter hover pixels.
+        // Hover paints no overlay, so incoming title, insertion position and
+        // tab titles cannot alter any bar pixels.
         painter.activeIndex = NSNotFound;
         painter.hoverIndex = 0;
         painter.incomingTitle = @"Incoming title must not be painted";
@@ -593,22 +682,50 @@ int main(void) {
         [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
         [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
         [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
-        NSColor *highlighted = [bitmap colorAtX:100 y:3], *ordinary = [bitmap colorAtX:400 y:3];
-        assert(![highlighted isEqual:ordinary]);
         NSData *hover_pixels = [NSData dataWithBytes:bitmap.bitmapData length:bitmap.bytesPerRow * bitmap.pixelsHigh];
         painter.incomingTitle = @""; painter.insertionX = 572;
         [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
         [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
         [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
         assert([hover_pixels isEqualToData:[NSData dataWithBytes:bitmap.bitmapData length:bitmap.bytesPerRow * bitmap.pixelsHigh]]);
+        painter.titles = @[@"Different", @"Names"];
+        [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
+        [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
+        [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
+        assert([hover_pixels isEqualToData:[NSData dataWithBytes:bitmap.bitmapData length:bitmap.bytesPerRow * bitmap.pixelsHigh]]);
+        painter.titles = @[@"Backend", @"Logs"];
         painter.hoverIndex = 1;
         [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
         [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
         [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
-        assert([[bitmap colorAtX:100 y:3] isEqual:ordinary]);
-        assert([[bitmap colorAtX:400 y:3] isEqual:highlighted]);
+        assert(![hover_pixels isEqualToData:[NSData dataWithBytes:bitmap.bitmapData length:bitmap.bytesPerRow * bitmap.pixelsHigh]]);
         NSData *hover_png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         assert([hover_png writeToFile:@"build/native-tab-hover.png" atomically:YES]);
+        // Insertion and hover-to-switch are different actions and must not
+        // share a fill style: the placeholder uses a light tile, the switch
+        // target uses a stronger accent fill with a selection bar.
+        painter.incomingTitle = @"Agent task";
+        painter.insertionX = 0;
+        painter.hoverIndex = NSNotFound;
+        [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
+        [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
+        [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
+        NSColor *placeholder_fill = [bitmap colorAtX:95 y:14];
+        painter.hoverIndex = 0;
+        [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
+        [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
+        [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
+        NSColor *switch_fill = [bitmap colorAtX:143 y:14];
+        assert(![placeholder_fill isEqual:switch_fill]);
+        // A supplied native frame paints the hint exactly on that tab.
+        painter.hoverRect = NSMakeRect(300, 6, 200, 16);
+        painter.hoverIndex = 0;
+        [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
+        [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
+        [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
+        assert([bitmap colorAtX:400 y:14].alphaComponent > 0.5);
+        assert([bitmap colorAtX:100 y:14].alphaComponent < 0.05);
+        painter.hoverRect = NSZeroRect;
         painter.hoverIndex = NSNotFound;
         // Empty titles fall back to New Tab; long Unicode titles clip without
         // drawing over the trailing native new-tab button, even at tiny widths.
@@ -619,6 +736,33 @@ int main(void) {
             [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:context];
             [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
         }
+        // Hovering a tab reserves a transparent strip below the bar and draws a
+        // floating hint there: exactly one half is the fully painted bar, the
+        // other contains capsule pixels plus transparent area.
+        NSBitmapImageRep *hint_bitmap = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:600 pixelsHigh:74 bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+            bytesPerRow:0 bitsPerPixel:0] autorelease];
+        NSGraphicsContext *hint_context = [NSGraphicsContext graphicsContextWithBitmapImageRep:hint_bitmap];
+        painter.titles = @[@"Backend", @"Logs"];
+        painter.activeIndex = NSNotFound;
+        painter.hoverIndex = 0;
+        painter.bounds = NSMakeRect(0, 0, 600, 74);
+        painter.barHeight = 28;
+        memset(hint_bitmap.bitmapData, 0, hint_bitmap.bytesPerRow * hint_bitmap.pixelsHigh);
+        [NSGraphicsContext saveGraphicsState]; [NSGraphicsContext setCurrentContext:hint_context];
+        [[NSColor clearColor] setFill]; NSRectFill(painter.bounds);
+        [painter drawRect:painter.bounds]; [NSGraphicsContext restoreGraphicsState];
+        BOOL hint_opaque = NO, hint_clear = NO;
+        for (NSInteger x = 0; x < 600; x++)
+            for (NSInteger y = 0; y < 74; y++) {
+                CGFloat alpha = [hint_bitmap colorAtX:x y:y].alphaComponent;
+                if (alpha > 0.9) hint_opaque = YES;
+                else if (alpha < 0.05) hint_clear = YES;
+            }
+        // Hover paints the hint directly on the tab and leaves the area below
+        // the bar untouched.
+        assert(hint_opaque && hint_clear);
     }
     return 0;
 }
