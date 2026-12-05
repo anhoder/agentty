@@ -25,7 +25,7 @@ appname: str = 'kitty'
 kitty_face = '🐱'
 # Bump the fork counter for every fork release; it must match the -agentty.N
 # suffix of the release tag (e.g. v0.51.0-agentty.1).
-version: Version = Version(0, 51, 0, 2)
+version: Version = Version(0, 51, 0, 3)
 str_version: str = '.'.join(map(str, version))
 _plat = sys.platform.lower()
 is_macos: bool = 'darwin' in _plat
